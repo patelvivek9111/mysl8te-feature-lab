@@ -14,7 +14,7 @@ import { canReadSubmission, loadSubmission, studentView, studiesCourse, teachesC
 import { assertMagic, EXTENSION_TO_FORMAT, formatSupport, uploadDir } from './services/extract';
 import { buildSimilarityReport } from './services/similarity';
 import { REVIEW_DECISIONS, refreshAfterSimilarity } from './services/aiAssessment';
-import { renderFeedbackPdf } from './services/pdfExport';
+import { ExportBusyError, getFeedbackPdf } from './services/exportRenderer';
 import { COMMENT_MAX_LENGTH, THREAD_MAX_COMMENTS, commentContent, parseStrokeData, strokeBounds, threadDescendants, threadOrder } from './services/annotationInput';
 import { markablePages, pageImage } from './services/pageImage';
 import { AnnotationType, Prisma } from '@prisma/client';
@@ -959,41 +959,65 @@ export function createApp() {
         return;
       }
       const visible = studentView(req.user!, submission);
-      let originalPdf: Uint8Array | null = null;
-      if (submission.document.format === 'PDF') {
-        originalPdf = await fs.readFile(path.join(uploadDir(), submission.document.storedFilename)).catch(() => null);
+      const grade = visible.grade;
+      const originalPath = submission.document.format === 'PDF' ? path.join(uploadDir(), submission.document.storedFilename) : null;
+      let pdf: Buffer;
+      try {
+        pdf = await getFeedbackPdf({
+          assignmentTitle: submission.assignment.title,
+          courseCode: submission.assignment.course.code,
+          studentName: submission.student.name,
+          version: submission.version,
+          submittedAt: submission.submittedAt,
+          fileName: submission.document.originalFilename,
+          format: submission.document.format,
+          text: submission.document.textContent,
+          grade: grade
+            ? {
+              score: grade.score,
+              maxScore: grade.maxScore,
+              letterGrade: grade.letterGrade,
+              feedback: grade.feedback,
+              isDraft: grade.isDraft,
+              rubricScores: (grade.rubricScores as Record<string, number> | null) ?? null,
+            }
+            : null,
+          rubric: (submission.assignment.rubric?.criteria ?? []).map((criterion) => ({
+            id: criterion.id,
+            title: criterion.title,
+            points: criterion.points,
+            ratings: criterion.ratings.map((rating) => ({ title: rating.title, points: rating.points })),
+          })),
+          annotations: visible.annotations.map((annotation) => ({
+            type: annotation.type,
+            page: annotation.page,
+            x: annotation.x,
+            y: annotation.y,
+            width: annotation.width,
+            height: annotation.height,
+            content: annotation.content,
+            color: annotation.color,
+            strokeData: annotation.strokeData,
+            anchor: annotation.anchor,
+            isDraft: annotation.isDraft,
+            authorName: annotation.createdBy.name,
+            replies: threadOrder(annotation.comments)
+              .map((comment) => ({ authorName: comment.createdBy.name, content: comment.content, isDraft: comment.isDraft, depth: comment.depth })),
+          })),
+        }, originalPath);
+      } catch (error) {
+        if (error instanceof ExportBusyError) {
+          res.setHeader('Retry-After', '5');
+          res.status(503).json({ error: error.message });
+          return;
+        }
+        throw error;
       }
-      const pdf = await renderFeedbackPdf({
-        assignmentTitle: submission.assignment.title,
-        courseCode: submission.assignment.course.code,
-        studentName: submission.student.name,
-        version: submission.version,
-        submittedAt: submission.submittedAt,
-        fileName: submission.document.originalFilename,
-        format: submission.document.format,
-        text: submission.document.textContent,
-        originalPdf,
-        grade: visible.grade
-          ? { ...visible.grade, rubricScores: (visible.grade.rubricScores as Record<string, number> | null) ?? null }
-          : null,
-        rubric: (submission.assignment.rubric?.criteria ?? []).map((criterion) => ({
-          id: criterion.id,
-          title: criterion.title,
-          points: criterion.points,
-          ratings: criterion.ratings.map((rating) => ({ title: rating.title, points: rating.points })),
-        })),
-        annotations: visible.annotations.map((annotation) => ({
-          ...annotation,
-          authorName: annotation.createdBy.name,
-          replies: threadOrder(annotation.comments)
-            .map((comment) => ({ authorName: comment.createdBy.name, content: comment.content, isDraft: comment.isDraft, depth: comment.depth })),
-        })),
-      });
       await audit(req.user!.id, 'export_feedback', 'submission', submission.id);
       const base = submission.assignment.title.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'submission';
       res.setHeader('Content-Disposition', `attachment; filename="feedback-${base}.pdf"`);
       res.setHeader('Cache-Control', 'no-store');
-      res.type('application/pdf').send(Buffer.from(pdf));
+      res.type('application/pdf').send(pdf);
     } catch (error) {
       next(error);
     }

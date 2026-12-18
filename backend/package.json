@@ -9,10 +9,11 @@
     "start": "node dist/index.js",
     "test": "npm run test:unit && npm run test:integration",
     "test:unit": "vitest run",
-    "test:integration": "node --import tsx --test --test-concurrency=1 src/extract.test.ts src/product.test.ts src/auth.test.ts src/annotations.test.ts src/similarityCache.test.ts",
+    "test:integration": "node --import tsx --test --test-concurrency=1 src/extract.test.ts src/product.test.ts src/auth.test.ts src/annotations.test.ts src/similarityCache.test.ts src/exportRenderer.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.test.json",
     "eval:ai-writing": "tsx scripts/eval-ai-writing.ts",
     "bench:similarity": "tsx scripts/bench-similarity.ts",
+    "bench:export": "tsx scripts/bench-export.ts",
     "db:migrate": "prisma migrate deploy",
     "db:migrate:dev": "prisma migrate dev"
   },
