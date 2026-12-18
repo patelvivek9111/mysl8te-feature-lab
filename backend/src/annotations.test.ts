@@ -74,6 +74,36 @@ async function upload(token: string, bytes: Buffer, name: string, type: string):
   return submissionId;
 }
 
+/** Holds a row lock on an annotation from outside the API, the way a slow concurrent thread write would. */
+async function holdAnnotationLock(annotationId: string): Promise<() => Promise<void>> {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  let locked!: () => void;
+  const ready = new Promise<void>((resolve) => { locked = resolve; });
+  const holder = prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM annotations WHERE id = ${annotationId} FOR UPDATE`;
+    locked();
+    await released;
+  }, { timeout: 30_000 });
+  await ready;
+  return async () => {
+    release();
+    await holder;
+  };
+}
+
+async function waitForLockWaiters(count: number): Promise<void> {
+  for (let i = 0; i < 200; i += 1) {
+    const [row] = await prisma.$queryRaw<Array<{ waiting: number }>>`
+      SELECT count(*)::int AS waiting FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+    if (row.waiting >= count) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.fail(`expected ${count} requests waiting on a row lock`);
+}
+
+const repliesAnnounced = (title: string) => title === 'New reply on your feedback' ? 1 : Number(/^(\d+) new replies/.exec(title)?.[1] ?? 0);
+
 test.before(async () => {
   await seedDemo();
   const app = createApp();
@@ -161,6 +191,118 @@ test('teacher and student reply in threads; drafts stay hidden and each side is 
   } finally {
     await json(`/api/annotations/${annotationId}`, teacher, { method: 'DELETE' });
     await json(`/api/annotations/${other.body.annotation.id}`, teacher, { method: 'DELETE' });
+  }
+});
+
+test('a thread write that cannot get the row lock in time fails with 409 and leaves no reply or notification', async () => {
+  const teacher = await login(DEMO_ACCOUNTS.teacher.email, DEMO_ACCOUNTS.teacher.password);
+  const submissionId = await gradedSubmissionId(teacher);
+  const created = await post(`/api/submissions/${submissionId}/annotations`, teacher, { type: 'POINT', content: 'Locked thread', anchor: { kind: 'text', start: 0, end: 5 } });
+  const annotationId = created.body.annotation.id as string;
+  await prisma.annotation.update({ where: { id: annotationId }, data: { isDraft: false, publishedAt: new Date() } });
+  const notificationsBefore = await prisma.notification.count({ where: { relatedEntityId: submissionId, type: 'COMMENT_ADDED' } });
+  const release = await holdAnnotationLock(annotationId);
+  try {
+    const reply = await post(`/api/annotations/${annotationId}/comments`, teacher, { content: 'Blocked by a slow writer' });
+    assert.equal(reply.status, 409);
+    assert.match(reply.body.error, /try again/);
+    assert.equal((await json(`/api/annotations/${annotationId}`, teacher, { method: 'DELETE' })).status, 409);
+  } finally {
+    await release();
+  }
+  try {
+    assert.equal(await prisma.comment.count({ where: { annotationId } }), 0);
+    assert.equal(await prisma.notification.count({ where: { relatedEntityId: submissionId, type: 'COMMENT_ADDED' } }), notificationsBefore);
+    assert.equal((await post(`/api/annotations/${annotationId}/comments`, teacher, { content: 'Works once the lock is gone' })).status, 201);
+  } finally {
+    await json(`/api/annotations/${annotationId}`, teacher, { method: 'DELETE' });
+  }
+});
+
+test('a reply racing the removal of its parent either lands and is removed with it, or is refused; nothing is orphaned', async () => {
+  const teacher = await login(DEMO_ACCOUNTS.teacher.email, DEMO_ACCOUNTS.teacher.password);
+  const grace = await login(DEMO_ACCOUNTS.grace.email, DEMO_ACCOUNTS.grace.password);
+  const submissionId = await gradedSubmissionId(teacher);
+  const created = await post(`/api/submissions/${submissionId}/annotations`, teacher, { type: 'POINT', content: 'Race me', anchor: { kind: 'text', start: 0, end: 5 } });
+  const annotationId = created.body.annotation.id as string;
+  await prisma.annotation.update({ where: { id: annotationId }, data: { isDraft: false, publishedAt: new Date() } });
+  const route = `/api/annotations/${annotationId}/comments`;
+  try {
+    const parent = await post(route, teacher, { content: 'Parent comment' });
+    const release = await holdAnnotationLock(annotationId);
+    let reply: Promise<{ status: number; body: { comment?: { id: string } } }>;
+    let removal: Promise<{ status: number; body: { deleted?: number } }>;
+    try {
+      reply = post(route, grace, { content: 'Child reply', parentId: parent.body.comment.id });
+      await waitForLockWaiters(1);
+      removal = json(`/api/comments/${parent.body.comment.id}`, teacher, { method: 'DELETE' });
+      await waitForLockWaiters(2);
+    } finally {
+      await release();
+    }
+    const [replied, removed] = await Promise.all([reply!, removal!]);
+    assert.equal(removed.status, 200);
+    if (replied.status === 201) assert.equal(removed.body.deleted, 2);
+    else assert.deepEqual([replied.status, removed.body.deleted], [400, 1]);
+    assert.equal(await prisma.comment.count({ where: { annotationId } }), 0);
+
+    const kept = await post(route, grace, { content: 'Reply before the annotation goes' });
+    const relock = await holdAnnotationLock(annotationId);
+    let late: Promise<{ status: number }>;
+    let dropped: Promise<{ status: number; body: { removedComments?: number } }>;
+    try {
+      dropped = json(`/api/annotations/${annotationId}`, teacher, { method: 'DELETE' });
+      await waitForLockWaiters(1);
+      late = post(route, grace, { content: 'Reply after the annotation goes', parentId: kept.body.comment.id });
+      await waitForLockWaiters(2);
+    } finally {
+      await relock();
+    }
+    assert.deepEqual([(await dropped!).status, (await dropped!).body.removedComments, (await late!).status], [200, 1, 404]);
+    assert.equal(await prisma.comment.count({ where: { annotationId } }), 0);
+  } finally {
+    await json(`/api/annotations/${annotationId}`, teacher, { method: 'DELETE' });
+  }
+});
+
+test('publishing waits for in-flight replies, publishes them, and tells the student how many replies are new', async () => {
+  const alan = await login(DEMO_ACCOUNTS.alan.email, DEMO_ACCOUNTS.alan.password);
+  const teacher = await login(DEMO_ACCOUNTS.teacher.email, DEMO_ACCOUNTS.teacher.password);
+  const alanId = (await prisma.user.findUniqueOrThrow({ where: { email: DEMO_ACCOUNTS.alan.email } })).id;
+  const submissionId = await upload(alan, Buffer.from('Notes on the reading. The second clause carries the irony.'), 'notes.txt', 'text/plain');
+  const created = await post(`/api/submissions/${submissionId}/annotations`, teacher, { type: 'POINT', content: 'Expand this', anchor: { kind: 'text', start: 0, end: 5 } });
+  const annotationId = created.body.annotation.id as string;
+  const route = `/api/annotations/${annotationId}/comments`;
+  try {
+    const first = await post(route, teacher, { content: 'Draft reply written earlier' });
+    assert.equal(first.body.comment.isDraft, true);
+    assert.equal(await prisma.notification.count({ where: { userId: alanId, relatedEntityId: submissionId } }), 0);
+
+    const release = await holdAnnotationLock(annotationId);
+    let reply: Promise<{ status: number }>;
+    let published: Promise<{ status: number }>;
+    try {
+      reply = post(route, teacher, { content: 'Reply saved while publishing' });
+      await waitForLockWaiters(1);
+      published = post(`/api/submissions/${submissionId}/grade`, teacher, { score: 9, maxScore: 10, publish: true });
+      await waitForLockWaiters(2);
+    } finally {
+      await release();
+    }
+    assert.deepEqual([(await reply!).status, (await published!).status], [201, 200]);
+
+    assert.equal(await prisma.comment.count({ where: { annotationId, isDraft: true } }), 0);
+    const notices = await prisma.notification.findMany({ where: { userId: alanId, relatedEntityId: submissionId } });
+    assert.equal(notices.filter((notice) => notice.type === 'GRADE_PUBLISHED').length, 1);
+    const replyNotices = notices.filter((notice) => notice.type === 'COMMENT_ADDED');
+    assert.equal(replyNotices.reduce((sum, notice) => sum + repliesAnnounced(notice.title), 0), 2);
+    const view = await json(`/api/submissions/${submissionId}`, alan);
+    const thread = view.body.submission.annotations.find((item: { id: string }) => item.id === annotationId).comments;
+    assert.deepEqual(thread.map((comment: { content: string }) => comment.content).sort(), ['Draft reply written earlier', 'Reply saved while publishing']);
+  } finally {
+    await json(`/api/annotations/${annotationId}`, teacher, { method: 'DELETE' });
+    await prisma.grade.deleteMany({ where: { submissionId } });
+    await prisma.notification.deleteMany({ where: { relatedEntityId: submissionId } });
   }
 });
 

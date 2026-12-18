@@ -16,7 +16,7 @@ import { buildSimilarityReport } from './services/similarity';
 import { REVIEW_DECISIONS, refreshAfterSimilarity } from './services/aiAssessment';
 import { ExportBusyError, getFeedbackPdf } from './services/exportRenderer';
 import { COMMENT_MAX_LENGTH, THREAD_MAX_COMMENTS, commentContent, parseStrokeData, strokeBounds, threadDescendants, threadOrder } from './services/annotationInput';
-import { markablePages, pageImage } from './services/pageImage';
+import { markablePages, pageImage, PageRenderBusyError } from './services/pageImage';
 import { AnnotationType, Prisma } from '@prisma/client';
 
 export interface AuthedRequest extends Request {
@@ -66,8 +66,8 @@ async function auth(req: AuthedRequest, res: Response, next: NextFunction): Prom
   }
 }
 
-async function courseMembers(courseId: string): Promise<{ teachers: string[]; students: string[] }> {
-  const course = await prisma.course.findUnique({
+async function courseMembers(courseId: string, db: Prisma.TransactionClient = prisma): Promise<{ teachers: string[]; students: string[] }> {
+  const course = await db.course.findUnique({
     where: { id: courseId },
     include: { teachers: true, students: true },
   });
@@ -80,10 +80,27 @@ async function courseMembers(courseId: string): Promise<{ teachers: string[]; st
 type Refusal = { refused: true; status: number; error: string };
 const refusal = (status: number, error: string): Refusal => ({ refused: true, status, error });
 
+const configuredLockWait = Number(process.env.THREAD_LOCK_TIMEOUT_MS);
+/** Must stay below Prisma's 5 s interactive-transaction timeout so a long wait fails as a lock conflict, not a closed transaction. */
+const THREAD_LOCK_TIMEOUT_MS = Number.isInteger(configuredLockWait) && configuredLockWait >= 100 && configuredLockWait <= 4000 ? configuredLockWait : 3000;
+
+async function boundLockWait(tx: Prisma.TransactionClient): Promise<void> {
+  await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = ${THREAD_LOCK_TIMEOUT_MS}`);
+}
+
 // Serializes thread writes per annotation so subtree deletes, author checks, and the reply cap see a stable thread.
 async function lockAnnotation(tx: Prisma.TransactionClient, id: string): Promise<{ isDraft: boolean } | null> {
+  await boundLockWait(tx);
   const rows = await tx.$queryRaw<Array<{ is_draft: boolean }>>`SELECT is_draft FROM annotations WHERE id = ${id} FOR UPDATE`;
   return rows[0] ? { isDraft: rows[0].is_draft } : null;
+}
+
+/** PostgreSQL lock_timeout (55P03), a deadlock (40P01), or a Prisma transaction that timed out or never got a connection (P2028). */
+export function isLockConflict(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
+  if (error.code === 'P2028') return true;
+  const meta = error.meta as { code?: unknown } | undefined;
+  return error.code === 'P2010' && (meta?.code === '55P03' || meta?.code === '40P01');
 }
 
 async function audit(userId: string | undefined, action: string, entity: string, entityId: string, changes?: unknown): Promise<void> {
@@ -696,27 +713,26 @@ export function createApp() {
           include: { createdBy: { select: { id: true, name: true, role: true } } },
         });
         await tx.auditLog.create({ data: { userId: user.id, action: 'comment', entity: 'comment', entityId: comment.id, changes: { annotationId: annotation.id, parentId, isDraft } } });
-        return { comment, isDraft };
+        const recipients = asStudent ? (await courseMembers(courseId, tx)).teachers : isDraft ? [] : [annotation.submission.studentId];
+        if (recipients.length) {
+          await tx.notification.createMany({
+            data: recipients.map((userId) => ({
+              userId,
+              type: 'COMMENT_ADDED' as const,
+              title: asStudent ? `${user.name} replied to feedback` : 'New reply on your feedback',
+              message: annotation.submission.assignment.title,
+              relatedEntity: 'submission',
+              relatedEntityId: annotation.submissionId,
+            })),
+          });
+        }
+        return { comment };
       });
       if ('refused' in result) {
         res.status(result.status).json({ error: result.error });
         return;
       }
-      const { comment, isDraft } = result;
-      const recipients = asStudent ? (await courseMembers(courseId)).teachers : isDraft ? [] : [annotation.submission.studentId];
-      if (recipients.length) {
-        await prisma.notification.createMany({
-          data: recipients.map((userId) => ({
-            userId,
-            type: 'COMMENT_ADDED' as const,
-            title: asStudent ? `${user.name} replied to feedback` : 'New reply on your feedback',
-            message: annotation.submission.assignment.title,
-            relatedEntity: 'submission',
-            relatedEntityId: annotation.submissionId,
-          })),
-        });
-      }
-      res.status(201).json({ comment });
+      res.status(201).json({ comment: result.comment });
     } catch (error) {
       next(error);
     }
@@ -774,7 +790,17 @@ export function createApp() {
         res.status(409).json({ error: 'The file is still being processed' });
         return;
       }
-      const image = await pageImage(document, Number(req.params.page)).catch(() => undefined);
+      let image: Awaited<ReturnType<typeof pageImage>> | undefined;
+      try {
+        image = await pageImage(document, Number(req.params.page), req.user!.id);
+      } catch (error) {
+        if (error instanceof PageRenderBusyError) {
+          res.setHeader('Retry-After', '3');
+          res.status(429).json({ error: error.message });
+          return;
+        }
+        image = undefined;
+      }
       if (image === undefined) {
         res.status(422).json({ error: 'This page could not be rendered' });
         return;
@@ -811,44 +837,56 @@ export function createApp() {
         res.status(400).json({ error: 'Score must be between 0 and the maximum' });
         return;
       }
-      const grade = await prisma.grade.upsert({
-        where: { submissionId: submission.id },
-        update: {
-          score,
-          maxScore,
-          feedback: req.body.feedback ? String(req.body.feedback) : null,
-          rubricScores: req.body.rubricScores ?? undefined,
-          gradedById: req.user!.id,
-          isDraft: !publish,
-          publishedAt: publish ? new Date() : null,
-        },
-        create: {
-          submissionId: submission.id,
-          gradedById: req.user!.id,
-          score,
-          maxScore,
-          feedback: req.body.feedback ? String(req.body.feedback) : null,
-          rubricScores: req.body.rubricScores ?? undefined,
-          isDraft: !publish,
-          publishedAt: publish ? new Date() : null,
-        },
-      });
-      if (publish) {
-        await prisma.annotation.updateMany({ where: { submissionId: submission.id, isDraft: true }, data: { isDraft: false, publishedAt: new Date() } });
-        await prisma.comment.updateMany({ where: { submissionId: submission.id, isDraft: true }, data: { isDraft: false, publishedAt: new Date() } });
-        await prisma.submission.update({ where: { id: submission.id }, data: { status: 'RETURNED' } });
-        await prisma.notification.create({
-          data: {
-            userId: submission.studentId,
-            type: 'GRADE_PUBLISHED',
-            title: 'Feedback published',
-            message: `${submission.assignment.title} has published feedback.`,
-            relatedEntity: 'submission',
-            relatedEntityId: submission.id,
+      const grade = await prisma.$transaction(async (tx) => {
+        if (publish) {
+          // Waits for in-flight thread writes, and makes replies that arrive later see the annotation as published,
+          // so no reply can be saved as a draft on feedback that is already visible.
+          await boundLockWait(tx);
+          await tx.$queryRaw`SELECT id FROM annotations WHERE submission_id = ${submission.id} ORDER BY id FOR UPDATE`;
+        }
+        const now = new Date();
+        const saved = await tx.grade.upsert({
+          where: { submissionId: submission.id },
+          update: {
+            score,
+            maxScore,
+            feedback: req.body.feedback ? String(req.body.feedback) : null,
+            rubricScores: req.body.rubricScores ?? undefined,
+            gradedById: req.user!.id,
+            isDraft: !publish,
+            publishedAt: publish ? now : null,
+          },
+          create: {
+            submissionId: submission.id,
+            gradedById: req.user!.id,
+            score,
+            maxScore,
+            feedback: req.body.feedback ? String(req.body.feedback) : null,
+            rubricScores: req.body.rubricScores ?? undefined,
+            isDraft: !publish,
+            publishedAt: publish ? now : null,
           },
         });
-      }
-      await audit(req.user!.id, publish ? 'publish-grade' : 'save-draft-grade', 'grade', grade.id);
+        if (publish) {
+          await tx.annotation.updateMany({ where: { submissionId: submission.id, isDraft: true }, data: { isDraft: false, publishedAt: now } });
+          const replies = await tx.comment.updateMany({ where: { submissionId: submission.id, isDraft: true }, data: { isDraft: false, publishedAt: now } });
+          await tx.submission.update({ where: { id: submission.id }, data: { status: 'RETURNED' } });
+          const notice = { userId: submission.studentId, relatedEntity: 'submission', relatedEntityId: submission.id };
+          await tx.notification.createMany({
+            data: [
+              { ...notice, type: 'GRADE_PUBLISHED' as const, title: 'Feedback published', message: `${submission.assignment.title} has published feedback.` },
+              ...(replies.count > 0 ? [{
+                ...notice,
+                type: 'COMMENT_ADDED' as const,
+                title: replies.count === 1 ? 'New reply on your feedback' : `${replies.count} new replies on your feedback`,
+                message: submission.assignment.title,
+              }] : []),
+            ],
+          });
+        }
+        await tx.auditLog.create({ data: { userId: req.user!.id, action: publish ? 'publish-grade' : 'save-draft-grade', entity: 'grade', entityId: saved.id } });
+        return saved;
+      });
       res.json({ grade });
     } catch (error) {
       next(error);
@@ -1039,6 +1077,11 @@ export function createApp() {
     if (error instanceof multer.MulterError) {
       const tooLarge = error.code === 'LIMIT_FILE_SIZE' || error.code === 'LIMIT_FIELD_VALUE';
       res.status(tooLarge ? 413 : 400).json({ error: tooLarge ? 'The upload is larger than the allowed size' : 'The upload request is not valid' });
+      return;
+    }
+    if (isLockConflict(error)) {
+      res.setHeader('Retry-After', '2');
+      res.status(409).json({ error: 'Someone else is changing this feedback right now; try again in a moment' });
       return;
     }
     console.error(JSON.stringify({ level: 'error', message: error.message }));

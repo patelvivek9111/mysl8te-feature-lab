@@ -11,23 +11,54 @@ export const PAGE_RENDER_DPI = 110;
 export const PAGE_RENDER_LIMIT = 200;
 /** Longest side in pixels, so an oversized page box cannot allocate a huge bitmap. */
 export const PAGE_RENDER_MAX_PIXELS = 2000;
-const configuredRenders = Number(process.env.PAGE_RENDER_CONCURRENCY);
-const MAX_CONCURRENT_RENDERS = Number.isInteger(configuredRenders) && configuredRenders >= 1 ? configuredRenders : 2;
+const positiveInt = (value: string | undefined, fallback: number) => {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : fallback;
+};
 
-let running = 0;
-const waiting: Array<() => void> = [];
-
-async function withRenderSlot<T>(work: () => Promise<T>): Promise<T> {
-  if (running >= MAX_CONCURRENT_RENDERS) await new Promise<void>((resolve) => waiting.push(resolve));
-  else running += 1;
-  try {
-    return await work();
-  } finally {
-    const nextInLine = waiting.shift();
-    if (nextInLine) nextInLine();
-    else running -= 1;
+export class PageRenderBusyError extends Error {
+  constructor() {
+    super('Too many pages are rendering for you right now; try again in a few seconds');
   }
 }
+
+/**
+ * Bounded render slots shared by everyone, plus a cap on how many renders one user may have
+ * queued or running, so one viewer paging through a long PDF cannot starve the others.
+ */
+export function createRenderQueue(options: { concurrency: number; perUser: number }) {
+  let running = 0;
+  const waiting: Array<() => void> = [];
+  const pendingByUser = new Map<string, number>();
+  return {
+    full: (userId: string) => (pendingByUser.get(userId) ?? 0) >= options.perUser,
+    async run<T>(userId: string, work: () => Promise<T>): Promise<T> {
+      const pending = pendingByUser.get(userId) ?? 0;
+      if (pending >= options.perUser) throw new PageRenderBusyError();
+      pendingByUser.set(userId, pending + 1);
+      try {
+        if (running >= options.concurrency) await new Promise<void>((resolve) => waiting.push(resolve));
+        else running += 1;
+        try {
+          return await work();
+        } finally {
+          const nextInLine = waiting.shift();
+          if (nextInLine) nextInLine();
+          else running -= 1;
+        }
+      } finally {
+        const left = (pendingByUser.get(userId) ?? 1) - 1;
+        if (left > 0) pendingByUser.set(userId, left);
+        else pendingByUser.delete(userId);
+      }
+    },
+  };
+}
+
+const renderQueue = createRenderQueue({
+  concurrency: positiveInt(process.env.PAGE_RENDER_CONCURRENCY, 2),
+  perUser: positiveInt(process.env.PAGE_RENDER_PER_USER, 4),
+});
 
 const IMAGE_TYPES: Partial<Record<DocumentFormat, string>> = {
   PNG: 'image/png',
@@ -56,23 +87,31 @@ async function longestSidePoints(filePath: string, page: number): Promise<number
 
 const inflight = new Map<string, Promise<string>>();
 
-/** Returns a cached PNG (or the original image) for one page; rendering runs once per page. */
-export async function pageImage(document: PageDocument, page: number): Promise<{ filePath: string; contentType: string } | null> {
+const pageCacheDir = () => path.join(uploadDir(), 'pages');
+
+/**
+ * Returns a cached PNG (or the original image) for one page; rendering runs once per page.
+ * Throws PageRenderBusyError when `userId` already has the per-user maximum of renders pending.
+ */
+export async function pageImage(document: PageDocument, page: number, userId: string): Promise<{ filePath: string; contentType: string } | null> {
   if (!Number.isInteger(page) || page < 1 || page > markablePages(document)) return null;
   const original = path.join(uploadDir(), document.storedFilename);
   const imageType = IMAGE_TYPES[document.format];
   if (imageType) return { filePath: original, contentType: imageType };
-  const cacheDir = path.join(uploadDir(), 'pages');
+  const cacheDir = pageCacheDir();
   const target = path.join(cacheDir, `${document.id}-${page}.png`);
   try {
-    await fs.access(target);
+    const now = new Date();
+    // The modification time doubles as last use, so the cache sweep evicts the least recently viewed pages first.
+    await fs.utimes(target, now, now);
     return { filePath: target, contentType: 'image/png' };
   } catch {
     // not rendered yet
   }
   let job = inflight.get(target);
   if (!job) {
-    job = withRenderSlot(async () => {
+    if (renderQueue.full(userId)) throw new PageRenderBusyError();
+    job = renderQueue.run(userId, async () => {
       await fs.mkdir(cacheDir, { recursive: true });
       const prefix = path.join(cacheDir, `${document.id}-${page}.tmp-${process.pid}-${Date.now()}`);
       try {
@@ -92,4 +131,63 @@ export async function pageImage(document: PageDocument, page: number): Promise<{
   }
   await job;
   return { filePath: target, contentType: 'image/png' };
+}
+
+const CACHE_FILE = /^(.+?)-(\d+)(\.png|\.tmp-\d+-\d+\.png)$/;
+/** Temp files older than this belong to a crashed or killed render. */
+const STALE_TEMP_MS = 10 * 60_000;
+
+export type PageCacheSweep = { removedOrphans: number; removedTemp: number; evicted: number; keptBytes: number };
+
+/**
+ * Deletes page renders whose document no longer exists, abandoned temp files, and then the least recently
+ * used pages until the cache fits in `maxBytes`. Renders in flight in this process are left alone.
+ */
+export async function prunePageCache(options: {
+  liveDocumentIds: (ids: string[]) => Promise<Set<string>>;
+  maxBytes: number;
+  dir?: string;
+  now?: number;
+}): Promise<PageCacheSweep> {
+  const dir = options.dir ?? pageCacheDir();
+  const now = options.now ?? Date.now();
+  const sweep: PageCacheSweep = { removedOrphans: 0, removedTemp: 0, evicted: 0, keptBytes: 0 };
+  const names = await fs.readdir(dir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return [] as string[];
+    throw error;
+  });
+  const files: Array<{ name: string; documentId: string; temp: boolean; size: number; mtimeMs: number }> = [];
+  for (const name of names) {
+    const match = CACHE_FILE.exec(name);
+    if (!match) continue;
+    const stat = await fs.stat(path.join(dir, name)).catch(() => null);
+    if (!stat?.isFile()) continue;
+    files.push({ name, documentId: match[1], temp: match[3] !== '.png', size: stat.size, mtimeMs: stat.mtimeMs });
+  }
+  const live = await options.liveDocumentIds([...new Set(files.map((file) => file.documentId))]);
+  const remove = async (name: string) => {
+    if (inflight.has(path.join(dir, name.replace(/\.tmp-.*$/, '.png')))) return false;
+    await fs.rm(path.join(dir, name), { force: true });
+    return true;
+  };
+  const kept: typeof files = [];
+  for (const file of files) {
+    if (file.temp) {
+      if (now - file.mtimeMs > STALE_TEMP_MS && await remove(file.name)) sweep.removedTemp += 1;
+    } else if (!live.has(file.documentId)) {
+      if (await remove(file.name)) sweep.removedOrphans += 1;
+    } else {
+      kept.push(file);
+    }
+  }
+  let total = kept.reduce((sum, file) => sum + file.size, 0);
+  for (const file of kept.sort((a, b) => a.mtimeMs - b.mtimeMs)) {
+    if (total <= options.maxBytes) break;
+    if (await remove(file.name)) {
+      total -= file.size;
+      sweep.evicted += 1;
+    }
+  }
+  sweep.keptBytes = total;
+  return sweep;
 }
