@@ -1,5 +1,6 @@
 // Similarity benchmark against PostgreSQL: builds a temporary assignment with N peer submissions,
-// then times report builds with the uncached engine, a cold cached index, a warm cached index, and
+// then times the uncached path (fetch every text and analyze, without writing a report),
+// and full report builds (including the database write) with a cold cached index, a warm cached index, and
 // a warm index after one new peer arrives. Everything it creates is deleted afterwards.
 // Usage: npx tsx scripts/bench-similarity.ts [documents=2000] [wordsPerDocument=500]
 import { randomUUID } from 'crypto';
@@ -67,7 +68,7 @@ async function main() {
       wordsPerDocument,
       overallPercent: { uncached: uncached.overallPercent, cached: cold?.overallPercent },
       sources: { uncached: uncached.sources.length, cached: cold?.sources.length },
-      ms: { uncachedEngineOnly: Math.round(uncachedMs), coldReport: Math.round(coldMs), warmReport: Math.round(warmMs), newPeerReport: Math.round(incrementalMs) },
+      ms: { uncachedFetchAndAnalyzeNoWrite: Math.round(uncachedMs), coldReport: Math.round(coldMs), warmReport: Math.round(warmMs), newPeerReport: Math.round(incrementalMs) },
       rssMb: Math.round(process.memoryUsage().rss / 1e6),
     }, null, 2));
   } finally {

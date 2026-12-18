@@ -147,6 +147,7 @@ export class SimilarityIndex {
     this.idToNum.delete(id);
     const d = this.docs[num];
     d.alive = false;
+    d.doc = { ...d.doc, text: '' };
     d.tokens = [];
     d.norms = [];
     d.hashes = new Uint32Array(0);
@@ -247,7 +248,7 @@ export class SimilarityIndex {
           mismatchRatioDenominator: MISMATCH_RATIO_DENOMINATOR,
           mismatchLookahead: MISMATCH_LOOKAHEAD,
           mergeGapWords: MERGE_GAP_WORDS,
-          corpusSize: this.size,
+          corpusSize: this.size - [...excludedIds].filter((id) => this.idToNum.has(id)).length,
           excludedSourceCount: excludedIds.size,
         },
       },

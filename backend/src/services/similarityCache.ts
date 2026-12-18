@@ -38,14 +38,14 @@ interface DocumentRow extends FingerprintRow {
 async function currentFingerprints(assignmentId: string): Promise<Map<string, string>> {
   const rows = await prisma.$queryRaw<FingerprintRow[]>`
     SELECT ${CORPUS_PREFIX} || c.id AS id,
-           md5(c.text) || ':' || md5(c.title || E'\n' || c.author || E'\n' || coalesce(c.source_url, '')) AS fp
+           c.content_hash AS fp
       FROM corpus_documents c
     UNION ALL
-    SELECT ${PEER_PREFIX} || s.id AS id, md5(d.text_content) || ':' || md5(u.name) AS fp
+    SELECT ${PEER_PREFIX} || s.id AS id, d.content_hash || md5(u.name) AS fp
       FROM submissions s
       JOIN documents d ON d.id = s.document_id
       JOIN users u ON u.id = s.student_id
-     WHERE s.assignment_id = ${assignmentId} AND d.text_content IS NOT NULL`;
+     WHERE s.assignment_id = ${assignmentId} AND d.content_hash IS NOT NULL AND d.content_hash <> md5('')`;
   return new Map(rows.map((row) => [row.id, row.fp]));
 }
 
@@ -56,19 +56,19 @@ async function loadDocuments(ids: string[], assignmentId: string): Promise<Docum
   if (corpusIds.length) {
     rows.push(...await prisma.$queryRaw<DocumentRow[]>`
       SELECT ${CORPUS_PREFIX} || c.id AS id,
-             md5(c.text) || ':' || md5(c.title || E'\n' || c.author || E'\n' || coalesce(c.source_url, '')) AS fp,
+             c.content_hash AS fp,
              c.title || ' — ' || c.author AS title, 'REFERENCE' AS type, c.text AS text, c.source_url AS url
         FROM corpus_documents c
        WHERE c.id = ANY(${corpusIds})`);
   }
   if (peerIds.length) {
     rows.push(...await prisma.$queryRaw<DocumentRow[]>`
-      SELECT ${PEER_PREFIX} || s.id AS id, md5(d.text_content) || ':' || md5(u.name) AS fp,
+      SELECT ${PEER_PREFIX} || s.id AS id, d.content_hash || md5(u.name) AS fp,
              'Another submission by ' || u.name AS title, 'STUDENT_PAPER' AS type, d.text_content AS text, NULL::text AS url
         FROM submissions s
         JOIN documents d ON d.id = s.document_id
         JOIN users u ON u.id = s.student_id
-       WHERE s.id = ANY(${peerIds}) AND s.assignment_id = ${assignmentId} AND d.text_content IS NOT NULL`);
+       WHERE s.id = ANY(${peerIds}) AND s.assignment_id = ${assignmentId} AND d.content_hash IS NOT NULL AND d.content_hash <> md5('')`);
   }
   return rows;
 }
