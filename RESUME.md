@@ -1,6 +1,6 @@
 # Resume Instructions
 
-**Last updated**: 2026-11-18  
+**Last updated**: 2026-12-18  
 **Canonical branch**: `cursor/academic-review-lab-ba77` ([PR #4](https://github.com/patelvivek9111/mysl8te-feature-lab/pull/4)). This is the only integration branch (ADR-010).  
 **Frozen**: `cursor/mysl8te-full-application-b175` (SQLite). Read it only to port remaining items listed in `TASK_QUEUE.md`. Do not commit to it.  
 **Base to preserve**: `main`. Do not merge PR #4 yourself.
@@ -28,11 +28,15 @@ Fresh VM without install having run: `sudo apt-get install -y postgresql poppler
 ## Verify (must stay green)
 
 ```bash
-cd backend && npm run typecheck && npm test     # 80 vitest unit + 33 node:test integration (PostgreSQL; needs poppler-utils)
+cd backend && npm run typecheck && npm test     # 80 vitest unit + 36 node:test integration (PostgreSQL; needs poppler-utils)
 cd ../frontend && npm run lint && npm run build && npx playwright test   # lint fails on warnings; 12 E2E with video, starts both servers
 ```
 
 CI (`.github/workflows/ci.yml`) runs the same steps on every PR and push to `main` against a fresh PostgreSQL 16 database. Check it with `gh run list --branch cursor/academic-review-lab-ba77`; a red run blocks the task it belongs to. Playwright videos are in the `playwright-results` artifact.
+
+Similarity benchmark: `cd backend && npm run bench:similarity` (2,000 documents by default; cleans up after itself).
+
+`documents.content_hash` and `corpus_documents.content_hash` are PostgreSQL generated columns (`@ignore` in Prisma). Change them only with hand-written migrations; `prisma db push` cannot create them.
 
 Schema changes: edit `backend/prisma/schema.prisma`, then `npx prisma migrate dev --name <change>` and commit the new migration folder. `scripts/migrate.sh` baselines databases created by the old `db push`.
 
@@ -44,7 +48,7 @@ Schema changes: edit `backend/prisma/schema.prisma`, then `npx prisma migrate de
 
 ## Architecture map
 
-- `backend/src/app.ts` routes (comment threads lock the annotation row via `lockAnnotation`); `services/` (auth sessions + password policy, rateLimit, access, extract, similarity service with excluded-offset backfill, AI assessment service with row-locked rebuilds, pdfExport, pageImage page renders, annotationInput validation); `worker.ts` background jobs; `seed.ts`; `index.ts` boot tasks (stale-model refresh, offset backfill).
+- `backend/src/app.ts` routes (comment threads lock the annotation row via `lockAnnotation`); `services/` (similarityCache per-assignment index, auth sessions + password policy, rateLimit, access, extract, similarity service with excluded-offset backfill, AI assessment service with row-locked rebuilds, pdfExport, pageImage page renders, annotationInput validation); `worker.ts` background jobs; `seed.ts`; `index.ts` boot tasks (stale-model refresh, offset backfill).
 - `backend/src/similarity/` k-gram engine (pure TS). `backend/src/ai-writing/` experimental signal module, evaluation harness, release gates (pure TS).
 - `backend/prisma/` schema and migrations. `frontend/src/App.tsx`, `AiReviewCard.tsx`, `CommentThreads.tsx`, `PageMarkup.tsx`; `frontend/tests/` Playwright.
 

@@ -1,13 +1,14 @@
 # Final Acceptance Criteria
 
-**Current verdict (2026-11-18): NOT RELEASE READY.**
+**Current verdict (2026-12-18): NOT RELEASE READY.**
 
 Working and tested: instructor/student login, course and assignment pages, student upload, background text extraction for TXT/PDF/DOCX, draft grades and annotations hidden from the author and from other students, publish, independent k-gram similarity (NEAR matches, quote/bibliography exclusions, ranked attribution) with classmates' names and text redacted for students, experimental AI-writing signals that are teacher-only with a mandatory recorded review, versioned Prisma migrations, revocable server-side sessions (logout, sign out everywhere, idle and absolute expiry), login and password-change rate limiting, password policy, annotated feedback PDF export (grade, rubric, numbered annotations with replies, text marks drawn over their character ranges, original PDF pages with page-positioned marks; drafts hidden from students), threaded teacher/student replies on annotations with notifications and mark-read controls, text strikethrough, area boxes and freehand drawing on rendered PDF/image pages, and Playwright coverage of the teacher-publish, AI-review, student-upload, PDF-download, reply-thread, page-drawing, and account/session paths.
 
-Not accepted yet: hosted URL, full format matrix, glyph-accurate PDF annotations, FREE_TEXT boxes in the UI, keyboard-operable drawing tools, zoom, glyph-accurate marks on original PDF pages for text-anchored annotations (they are drawn on the extracted text instead), distributed (multi-IP) per-account brute-force protection and MFA, real-world AI or similarity benchmarks, performance numbers, and a full independent security sign-off.
+Not accepted yet: hosted URL, full format matrix, glyph-accurate PDF annotations, FREE_TEXT boxes in the UI, keyboard-operable drawing tools, zoom, glyph-accurate marks on original PDF pages for text-anchored annotations (they are drawn on the extracted text instead), distributed (multi-IP) per-account brute-force protection and MFA, real-world AI or similarity benchmarks, performance numbers beyond similarity report generation, and a full independent security sign-off.
 
 ## Independent reviews
 
+- **2026-12-18, similarity index cache review** (read-only subagents `bc-740e34b5-2f90-589f-9d31-a8435356c16e`, re-review `bc-0bb9b8ec-1af9-5f76-bfd1-43c4f973bd74`, scope: PERF-1 commits). No high findings; results identical to the uncached engine, no self-matching, no cross-assignment leakage. Fixed in the same run: every warm call hashed the whole corpus in PostgreSQL (medium; now generated `content_hash` columns); removed documents kept their text; empty peer texts were indexed; `corpusSize` counted the analyzed submission; benchmark labels; tests for reference edits, isolation, and empty text. Re-review: no high or medium findings. Open (low): reference corpus copied per cached assignment; table rewrite when the migration first runs.
 - **2026-11-18, CI workflow and Review effect review** (read-only subagent `bc-7e3a8ac1-04a6-50c2-8962-ceb7f32143fd`, scope: CI-1 commits). No high or medium findings; workflow permissions are read-only and use no secrets. Fixed in the same run: a late response for the previous submission could refill the grade form after switching; a failed preview fetch was never retried; the CI frontend build ran in development mode; consecutive pushes to `main` cancelled each other's runs. Open (low, SEC-2): pin actions to commit SHAs.
 
 - **2026-11-18, annotation threads and page markup review** (read-only subagent `bc-dbf472d5-2806-5b90-b293-e982eaf26b48`, scope: ANNOT-2 commits). No high findings and no draft or peer leakage (comments, notifications, page images, export). Fixed in the same run: unbounded concurrent `pdftoppm` renders and oversized page bitmaps (now a render semaphore and a 2000 px cap from the `pdfinfo` page size); annotation deletes removed student replies without an audit record (now audited in the same transaction); reply/delete races could orphan replies, bypass the author 409, or exceed the 200-reply cap (now row-locked on the annotation); drawing view hid the original PDF (now a collapsible original preview); author deletes skipped enrollment; publish overwrote earlier `publishedAt`; pointer and point-cap bugs. Re-review confirmed no high or medium issues. Open (low, ANNOT-3): notification writes outside the transaction, lock-wait timeouts surface as 500, per-user render queue fairness, lazy-load of the original PDF, page-cache eviction, keyboard drawing.
@@ -189,7 +190,7 @@ The mission is complete when ALL of these criteria are met:
 ### 19. Performance Benchmarks
 - [ ] Document processing time measured
 - [ ] Annotation save latency measured
-- [ ] Similarity report generation time measured
+- [x] Similarity report generation time measured (`docs/evaluations/PERFORMANCE.md`)
 - [ ] Concurrent user capacity tested
 - [ ] Performance meets targets
 

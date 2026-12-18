@@ -1,6 +1,6 @@
 # Task Queue
 
-**Last updated**: 2026-11-18 (CI-1)  
+**Last updated**: 2026-12-18 (PERF-1)  
 **Branch**: `cursor/academic-review-lab-ba77` (canonical, ADR-010)
 
 DONE means code plus passing automated tests on this branch.
@@ -23,11 +23,12 @@ DONE means code plus passing automated tests on this branch.
 | REVIEW-INT-2: excluded-region offsets (migration + boot backfill), document overlay of exact/near matches and exclusions, teacher matching-options form with strict validation and audit, AI paraphrase refresh on recalculation with review history, row-locked AI rebuilds and advisory-locked report rebuilds, admin policy (ADR-011); independent review findings fixed | product tests 22-23 and 26, `tests/similarity.spec.ts` (2) |
 | ANNOT-2: reply threads (teacher + submitting student, nested, drafts until publish, row-locked create/delete, audited), notification mark-read and mark-all-read UI, strikethrough tool, area and freehand markup on rendered PDF/image pages (`/api/documents/:id/pages/:n`, render semaphore, 2000 px cap), validated stroke data and annotation input, threaded replies in the PDF export; independent review findings fixed | `src/annotations.test.ts` (5), `src/services/annotationInput.test.ts` (6), `tests/annotations.spec.ts` (2) |
 | CI-1: GitHub Actions (`.github/workflows/ci.yml`) on PRs, pushes to `main`, and manual dispatch: PostgreSQL 16 service on a fresh database, poppler-utils, migrations with drift check, backend typecheck + unit + integration, frontend lint (warnings fatal) + production build, Playwright with report and video artifacts. Review effect lint warnings fixed (stable `reload`, derived preview URL, stale-response guard, preview retry); independent review had no high/medium findings | GitHub Actions runs 44407109320 and 44409427082 on PR #4 |
+| PERF-1: per-assignment cached similarity index (port of the SQLite branch's incremental `SimilarityIndex` use) validated on every use against PostgreSQL-generated `content_hash` columns, serialized refreshes, LRU cap; O(s log s) overlay sweep; 2,000-document benchmark (warm report 17 ms vs 370 ms uncached); independent review findings fixed | `src/similarityCache.test.ts` (3), `npm run bench:similarity`, `docs/evaluations/PERFORMANCE.md` |
 | PORT-SEC: revocable hashed sessions, logout/logout-all, password change + policy, login and password-change rate limiting, enumeration-safe login, security headers, JSON/upload size errors, Account UI; independent review findings fixed | `src/auth.test.ts` (11), `src/services/authPolicy.test.ts` (10), `tests/auth.spec.ts` (3) |
 
 ## Ready (priority order)
 
-1. **PERF-1** Per-course cached similarity index (port `similarityIndex` caching approach), move PDF export rendering off the request thread (worker or cache), make the similarity overlay sweep O(n log n) (currently boundaries x spans), and benchmarks: 25 MB PDF extract, 2k-document corpus via API, 500 annotations.
+1. **PERF-2** Move annotated PDF export rendering off the request thread (worker job or cache keyed by submission + annotation/grade versions); benchmarks for 25 MB PDF extraction and a 500-annotation document (load, save latency, export); record results in `docs/evaluations/PERFORMANCE.md`. Optional from the PERF-1 review: share one reference-corpus index across assignments, size the cache by documents instead of assignments.
 2. **ANNOT-3** FREE_TEXT boxes on pages; keyboard-operable area/drawing creation (e.g. numeric box entry) and accessible list of page marks; page markup zoom; lazy-load the original PDF preview; page-cache eviction when documents are removed; per-user render queue limits; move notification writes into the comment transaction and map lock-wait timeouts (P2028) to 409; COMMENT_ADDED notifications for draft replies published with the grade; concurrency tests for reply/delete.
 3. **FMT-1** Format matrix expansion only with passing tests: ODT, XLSX/PPTX text, OCR (tesseract), Office-to-PDF (LibreOffice).
 4. **E5** Turnitin-style match groups (not cited/quoted, missing quotations, missing citation) on top of quote/citation detection.
