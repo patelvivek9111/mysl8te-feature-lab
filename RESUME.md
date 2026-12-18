@@ -28,13 +28,13 @@ Fresh VM without install having run: `sudo apt-get install -y postgresql poppler
 ## Verify (must stay green)
 
 ```bash
-cd backend && npm run typecheck && npm test     # 80 vitest unit + 41 node:test integration (PostgreSQL; needs poppler-utils)
+cd backend && npm run typecheck && npm test     # 87 vitest unit + 44 node:test integration (PostgreSQL; needs poppler-utils)
 cd ../frontend && npm run lint && npm run build && npx playwright test   # lint fails on warnings; 12 E2E with video, starts both servers
 ```
 
 CI (`.github/workflows/ci.yml`) runs the same steps on every PR and push to `main` against a fresh PostgreSQL 16 database. Check it with `gh run list --branch cursor/academic-review-lab-ba77`; a red run blocks the task it belongs to. Playwright videos are in the `playwright-results` artifact.
 
-Benchmarks (each cleans up after itself): `cd backend && npm run bench:similarity` (2,000 documents) and `npm run bench:export` (25 MB PDF extraction; 500-annotation save/load/export, worker vs inline). Export renderer settings: `EXPORT_RENDER_THREADS` (default 2, `0` = inline), `EXPORT_RENDER_QUEUE`, `EXPORT_RENDER_TIMEOUT_MS`, `EXPORT_RENDER_HEAP_MB`, `EXPORT_CACHE_MB`.
+Benchmarks (each cleans up after itself): `cd backend && npm run bench:similarity` (2,000 documents) and `npm run bench:export` (25 MB PDF extraction; 500-annotation save/load/export, worker vs inline). Thread and page settings: `THREAD_LOCK_TIMEOUT_MS` (default 3000, max 4000; lock waits beyond it return 409), `PAGE_RENDER_CONCURRENCY`, `PAGE_RENDER_PER_USER` (default 4; more pending renders return 429), `PAGE_CACHE_MB` (default 1024; swept at boot and hourly). Export renderer settings: `EXPORT_RENDER_THREADS` (default 2, `0` = inline), `EXPORT_RENDER_QUEUE`, `EXPORT_RENDER_TIMEOUT_MS`, `EXPORT_RENDER_HEAP_MB`, `EXPORT_CACHE_MB`.
 
 `documents.content_hash` and `corpus_documents.content_hash` are PostgreSQL generated columns (`@ignore` in Prisma). Change them only with hand-written migrations; `prisma db push` cannot create them.
 
@@ -48,7 +48,7 @@ Schema changes: edit `backend/prisma/schema.prisma`, then `npx prisma migrate de
 
 ## Architecture map
 
-- `backend/src/app.ts` routes (comment threads lock the annotation row via `lockAnnotation`); `services/` (similarityCache per-assignment index, auth sessions + password policy, rateLimit, access, extract, similarity service with excluded-offset backfill, AI assessment service with row-locked rebuilds, pdfExport + exportRenderer (worker-thread pool, per-view cache) + pdfExportWorker, pageImage page renders, annotationInput validation); `worker.ts` background jobs; `seed.ts`; `index.ts` boot tasks (stale-model refresh, offset backfill).
+- `backend/src/app.ts` routes (comment threads lock the annotation row via `lockAnnotation`; grade publish locks all of the submission's annotation rows first; `services/dbErrors.ts` maps lock conflicts to 409); `services/` (similarityCache per-assignment index, auth sessions + password policy, rateLimit, access, extract, similarity service with excluded-offset backfill, AI assessment service with row-locked rebuilds, pdfExport + exportRenderer (worker-thread pool, per-view cache) + pdfExportWorker, pageImage page renders, annotationInput validation); `worker.ts` background jobs; `seed.ts`; `index.ts` boot tasks (stale-model refresh, offset backfill).
 - `backend/src/similarity/` k-gram engine (pure TS). `backend/src/ai-writing/` experimental signal module, evaluation harness, release gates (pure TS).
 - `backend/prisma/` schema and migrations. `frontend/src/App.tsx`, `AiReviewCard.tsx`, `CommentThreads.tsx`, `PageMarkup.tsx`; `frontend/tests/` Playwright.
 

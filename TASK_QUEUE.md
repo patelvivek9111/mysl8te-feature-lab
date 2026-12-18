@@ -1,6 +1,6 @@
 # Task Queue
 
-**Last updated**: 2026-12-18 (PERF-2)  
+**Last updated**: 2026-12-18 (ANNOT-3a)  
 **Branch**: `cursor/academic-review-lab-ba77` (canonical, ADR-010)
 
 DONE means code plus passing automated tests on this branch.
@@ -25,11 +25,12 @@ DONE means code plus passing automated tests on this branch.
 | CI-1: GitHub Actions (`.github/workflows/ci.yml`) on PRs, pushes to `main`, and manual dispatch: PostgreSQL 16 service on a fresh database, poppler-utils, migrations with drift check, backend typecheck + unit + integration, frontend lint (warnings fatal) + production build, Playwright with report and video artifacts. Review effect lint warnings fixed (stable `reload`, derived preview URL, stale-response guard, preview retry); independent review had no high/medium findings | GitHub Actions runs 44407109320 and 44409427082 on PR #4 |
 | PERF-1: per-assignment cached similarity index (port of the SQLite branch's incremental `SimilarityIndex` use) validated on every use against PostgreSQL-generated `content_hash` columns, serialized refreshes, LRU cap; O(s log s) overlay sweep; 2,000-document benchmark (warm report 17 ms vs 370 ms uncached); independent review findings fixed | `src/similarityCache.test.ts` (3), `npm run bench:similarity`, `docs/evaluations/PERFORMANCE.md` |
 | PERF-2: feedback PDF export rendered on a worker-thread pool (inline render blocked the event loop 166 ms; on the worker max 8.5 ms) with a per-view content-keyed LRU cache (hit 23 ms), shared in-flight renders, admission limit before file reads (503 + Retry-After), render and queue timeouts, worker heap cap; benchmark for 25 MB PDF extraction (316 ms) and a 500-annotation document (save p50 12 ms, load p50 25 ms); independent review findings fixed | `src/exportRenderer.test.ts` (5), `npm run bench:export`, `docs/evaluations/PERFORMANCE.md` |
+| ANNOT-3a: thread and publish consistency: bounded row-lock waits (`THREAD_LOCK_TIMEOUT_MS`) with lock timeouts and deadlocks returning 409 and transaction/pool timeouts 503; COMMENT_ADDED notifications written in the comment transaction; grade save/publish in one transaction that row-locks the submission's annotations (a teacher reply racing publish can no longer stay a hidden draft on published feedback) and announces published draft replies; per-user page-render cap (`PAGE_RENDER_PER_USER`, 429 + Retry-After); page cache sweep at boot and hourly (renders of removed documents, stale temp files, LRU above `PAGE_CACHE_MB`); concurrency tests for reply/delete/publish; independent review findings fixed | `src/annotations.test.ts` (8), `src/services/pageImage.test.ts` (4), `src/services/dbErrors.test.ts` (3) |
 | PORT-SEC: revocable hashed sessions, logout/logout-all, password change + policy, login and password-change rate limiting, enumeration-safe login, security headers, JSON/upload size errors, Account UI; independent review findings fixed | `src/auth.test.ts` (11), `src/services/authPolicy.test.ts` (10), `tests/auth.spec.ts` (3) |
 
 ## Ready (priority order)
 
-1. **ANNOT-3** FREE_TEXT boxes on pages; keyboard-operable area/drawing creation (e.g. numeric box entry) and accessible list of page marks; page markup zoom; lazy-load the original PDF preview; page-cache eviction when documents are removed; per-user render queue limits; move notification writes into the comment transaction and map lock-wait timeouts (P2028) to 409; COMMENT_ADDED notifications for draft replies published with the grade; concurrency tests for reply/delete.
+1. **ANNOT-3b** (frontend) FREE_TEXT boxes on pages; keyboard-operable area/drawing creation (e.g. numeric box entry) and accessible list of page marks; page markup zoom; lazy-load the original PDF preview; show the 409/429 retry messages from ANNOT-3a in the UI. Low items from the ANNOT-3a review: on ENOENT for a swept cached page, re-render once instead of 404; integration test for an ORM-statement lock timeout returning 409; match only the SQLSTATE in `isLockConflict` message parsing.
 2. **FMT-1** Format matrix expansion only with passing tests: ODT, XLSX/PPTX text, OCR (tesseract), Office-to-PDF (LibreOffice).
 3. **E5** Turnitin-style match groups (not cited/quoted, missing quotations, missing citation) on top of quote/citation detection.
 4. **G2** Institution isolation tests and admin UI.
