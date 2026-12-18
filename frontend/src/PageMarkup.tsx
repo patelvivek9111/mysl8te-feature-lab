@@ -74,9 +74,16 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
   const [zoom, setZoom] = useState(100)
   const [naturalWidth, setNaturalWidth] = useState(0)
   const [selected, setSelected] = useState<string | null>(null)
+  const [drafts, setDrafts] = useState<Partial<Record<keyof Box, string>>>({})
   const drawing = useRef(false)
   const autoRetries = useRef(0)
   const svgRef = useRef<SVGSVGElement>(null)
+  const stageRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!selected) return
+    stageRef.current?.querySelector(`[data-mark-id="${CSS.escape(selected)}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [selected, zoom])
 
   const pageKey = `${documentId}:${page}`
   const image = loaded?.key === pageKey ? loaded.url : null
@@ -120,6 +127,7 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
   function discard() {
     setArea(null)
     setStrokes([])
+    setDrafts({})
   }
 
   function confirmDiscard(): boolean {
@@ -144,7 +152,10 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
     svgRef.current?.setPointerCapture?.(event.pointerId)
     drawing.current = true
     const point = toPoint(event)
-    if (boxTool) setArea({ from: point, to: point })
+    if (boxTool) {
+      setDrafts({})
+      setArea({ from: point, to: point })
+    }
     else setStrokes((current) => current.length < 50 && countPoints(current) < MAX_POINTS ? [...current, [point]] : current)
   }
 
@@ -179,13 +190,22 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
   const pending = tool === 'FREE_DRAW' ? strokes.length > 0 : boxReady
   const savable = pending && (tool !== 'FREE_TEXT' || Boolean(text))
 
+  // Typed values stay as drafts, so a field can be cleared and retyped, and a width cut short by a large Left
+  // comes back when Left is lowered again. The box on the page uses the last value of each field that parses.
   function setBoxField(field: keyof Box, raw: string) {
-    const value = Number(raw)
-    if (raw === '' || !Number.isFinite(value)) return
-    const next = { ...(box ?? { x: 10, y: 10, width: 30, height: 10 }), [field]: Math.max(0, Math.min(100, value)) }
-    next.width = Math.min(next.width, 100 - next.x)
-    next.height = Math.min(next.height, 100 - next.y)
-    setArea({ from: { x: next.x, y: next.y }, to: { x: next.x + next.width, y: next.y + next.height } })
+    const current = box ?? { x: 10, y: 10, width: 30, height: 10 }
+    const next = { ...drafts, [field]: raw }
+    for (const [key] of BOX_FIELDS) next[key] ??= String(round(current[key]))
+    setDrafts(next)
+    const value = (key: keyof Box) => {
+      const parsed = Number(next[key])
+      return next[key] !== '' && Number.isFinite(parsed) ? Math.max(0, Math.min(100, parsed)) : current[key]
+    }
+    const x = value('x')
+    const y = value('y')
+    const width = Math.min(value('width'), 100 - x)
+    const height = Math.min(value('height'), 100 - y)
+    setArea({ from: { x, y }, to: { x: x + width, y: y + height } })
   }
 
   async function save() {
@@ -197,12 +217,18 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
         ? { type: 'FREE_DRAW', page, strokeData: JSON.stringify(strokes), content, color: '#c0392b' }
         : { type: tool, page, ...box, content, color: tool === 'FREE_TEXT' ? '#2c5f8a' : '#c0392b' }
       await api(`/api/submissions/${submissionId}/annotations`, { method: 'POST', body: JSON.stringify(body) })
-      discard()
-      await onSaved()
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Could not save the markup'
       const retryable = err instanceof ApiError && [409, 429, 503].includes(err.status)
       setError(retryable ? `${sentence(message)} Your markup is still here, so you can save it again.` : message)
+      setSaving(false)
+      return
+    }
+    discard()
+    try {
+      await onSaved()
+    } catch {
+      setError('The markup was saved, but the page could not refresh. Reload to see it.')
     } finally {
       setSaving(false)
     }
@@ -255,8 +281,8 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
           </fieldset>
         )}
       </div>
-      <div className="page-scroll" data-testid="page-scroll">
-        <div className={zoomed ? 'page-stage zoomed' : 'page-stage'} style={stageStyle} data-testid="page-stage">
+      <div className="page-scroll" data-testid="page-scroll" role="region" aria-label={`Page ${page} at ${zoom}%`} tabIndex={0}>
+        <div ref={stageRef} className={zoomed ? 'page-stage zoomed' : 'page-stage'} style={stageStyle} data-testid="page-stage">
           {image && (
             <img
               src={image}
@@ -278,6 +304,7 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
                 <div
                   key={annotation.id}
                   data-testid="saved-text"
+                  data-mark-id={annotation.id}
                   className={selected === annotation.id ? 'page-text-box selected' : 'page-text-box'}
                   style={{ left: `${annotation.x}%`, top: `${annotation.y}%`, width: `${annotation.width}%`, height: `${annotation.height}%`, borderColor: annotation.color ?? '#2c5f8a' }}
                 >
@@ -306,7 +333,7 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
               {onPage.map((annotation) => {
                 if (annotation.type === 'FREE_DRAW') {
                   return (
-                    <g key={annotation.id} data-testid="saved-drawing" className={markClass(annotation.id)} stroke={annotation.color ?? '#c0392b'}>
+                    <g key={annotation.id} data-testid="saved-drawing" data-mark-id={annotation.id} className={markClass(annotation.id)} stroke={annotation.color ?? '#c0392b'}>
                       <title>{annotation.content || 'Drawing'}</title>
                       {parseStrokes(annotation.strokeData).map((stroke, index) => <polyline key={index} points={polyline(stroke)} fill="none" strokeWidth={2} vectorEffect="non-scaling-stroke" />)}
                     </g>
@@ -314,7 +341,7 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
                 }
                 if (annotation.type === 'FREE_TEXT') return null
                 return (
-                  <rect key={annotation.id} data-testid="saved-area" className={markClass(annotation.id)} x={annotation.x} y={annotation.y} width={annotation.width ?? 0} height={annotation.height ?? 0} fill="none" stroke={annotation.color ?? '#c0392b'} strokeWidth={2} vectorEffect="non-scaling-stroke">
+                  <rect key={annotation.id} data-testid="saved-area" data-mark-id={annotation.id} className={markClass(annotation.id)} x={annotation.x} y={annotation.y} width={annotation.width ?? 0} height={annotation.height ?? 0} fill="none" stroke={annotation.color ?? '#c0392b'} strokeWidth={2} vectorEffect="non-scaling-stroke">
                     <title>{annotation.content || 'Area'}</title>
                   </rect>
                 )
@@ -336,8 +363,13 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
                 max={100}
                 step={0.5}
                 data-testid={`box-${field}`}
-                value={box ? round(box[field]) : ''}
+                value={drafts[field] ?? (box ? round(box[field]) : '')}
                 onChange={(event) => setBoxField(field, event.target.value)}
+                onBlur={() => {
+                  if (drafts[field] !== undefined && (drafts[field] === '' || !Number.isFinite(Number(drafts[field])))) {
+                    setDrafts((current) => ({ ...current, [field]: box ? String(round(box[field])) : undefined }))
+                  }
+                }}
               />
             </label>
           ))}
@@ -357,7 +389,7 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
         </div>
       )}
       {error && <p className="error" role="alert">{error}</p>}
-      {image && (
+      {(image || onPage.length > 0) && (
         <div className="page-marks-panel">
           <h3 id={`page-marks-${documentId}`}>Markup on page {page}</h3>
           {onPage.length === 0 && <p className="note">No markup on this page yet.</p>}
@@ -367,7 +399,7 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
                 <li key={annotation.id} data-testid="page-mark">
                   <span>{describe(annotation)}</span>{' '}
                   <button type="button" className="link-button" aria-pressed={selected === annotation.id} onClick={() => setSelected((current) => current === annotation.id ? null : annotation.id)}>
-                    {selected === annotation.id ? 'Unmark' : 'Show on page'}
+                    Show on page
                   </button>
                 </li>
               ))}

@@ -48,10 +48,11 @@ export class ApiError extends Error {
 }
 
 async function failure(response: Response, fallback: string): Promise<ApiError> {
-  const payload = await response.json().catch(() => ({ error: '' })) as { error?: string };
+  const payload = await response.json().catch(() => null) as { error?: unknown } | null;
+  const message = typeof payload?.error === 'string' ? payload.error : '';
   const seconds = Number(response.headers.get('Retry-After'));
   const retryAfter = Number.isFinite(seconds) && seconds > 0 && seconds <= 60 ? seconds : null;
-  return new ApiError(payload.error || fallback, response.status, retryAfter);
+  return new ApiError(message || fallback, response.status, retryAfter);
 }
 
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {

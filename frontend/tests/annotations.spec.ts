@@ -204,10 +204,10 @@ test('teacher places a text box by keyboard, zooms, finds it in the page list, a
   await signOut(page);
 
   await signIn(page, 'ada@demo.lab', 'DemoTeacher!2026');
-  let busy = true;
+  // Two refusals: in dev, StrictMode cancels the first request, so the second one is the 429 the page shows.
   let refusedRenders = 0;
   await page.route('**/api/documents/*/pages/1', async (route) => {
-    if (!busy) return route.continue();
+    if (refusedRenders >= 2) return route.continue();
     refusedRenders += 1;
     return route.fulfill({
       status: 429,
@@ -221,10 +221,9 @@ test('teacher places a text box by keyboard, zooms, finds it in the page list, a
   });
   await page.goto(submissionUrl);
   await expect(page.getByTestId('page-load-error')).toContainText('Too many pages are rendering for you right now; try again in a few seconds. Retrying in 1 s');
-  busy = false;
   await expect(page.getByRole('img', { name: 'Page 1 of the submission' })).toBeVisible();
   await expect(page.getByTestId('page-load-error')).toHaveCount(0);
-  expect(refusedRenders).toBeGreaterThan(0);
+  expect(refusedRenders).toBe(2);
 
   await page.getByTestId('annotation-comment').fill('Cite the archive here.');
   await page.getByTestId('tool-area').focus();
@@ -233,9 +232,18 @@ test('teacher places a text box by keyboard, zooms, finds it in the page list, a
   await page.getByTestId('box-x').focus();
   for (const value of ['50', '60', '40', '12']) {
     await page.keyboard.press('ControlOrMeta+A');
+    await page.keyboard.press('Backspace');
     await page.keyboard.type(value);
     await page.keyboard.press('Tab');
   }
+  await page.getByTestId('box-x').focus();
+  for (const value of ['95', '50']) {
+    await page.keyboard.press('ControlOrMeta+A');
+    await page.keyboard.press('Backspace');
+    await page.keyboard.type(value);
+  }
+  await expect(page.getByTestId('box-width')).toHaveValue('40');
+  for (let i = 0; i < 4; i += 1) await page.keyboard.press('Tab');
   await expect(page.getByTestId('save-markup')).toBeFocused();
   await expect(page.getByTestId('save-markup')).toHaveText('Save text box');
 
@@ -261,7 +269,7 @@ test('teacher places a text box by keyboard, zooms, finds it in the page list, a
 
   await mark.getByRole('button', { name: 'Show on page' }).click();
   await expect(textBox).toHaveClass(/selected/);
-  await expect(mark.getByRole('button', { name: 'Unmark' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(mark.getByRole('button', { name: 'Show on page' })).toHaveAttribute('aria-pressed', 'true');
 
   const stage = page.getByTestId('page-stage');
   const before = (await stage.boundingBox())!.width;

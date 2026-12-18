@@ -819,18 +819,18 @@ export function createApp(hooks: AppHooks = {}) {
           }
           // The cache sweep can remove a page between the lookup and the read; render it again once.
           if (retried) {
-            res.status(404).json({ error: 'Page not found' });
+            res.type('json').status(404).json({ error: 'Page not found' });
             return;
           }
           pageImage(document, Number(req.params.page), req.user!.id).then((again) => {
             if (again) send(again, true);
-            else res.status(404).json({ error: 'Page not found' });
+            else res.type('json').status(404).json({ error: 'Page not found' });
           }).catch((retryError: unknown) => {
             if (retryError instanceof PageRenderBusyError) {
               res.setHeader('Retry-After', '3');
-              res.status(429).json({ error: retryError.message });
+              res.type('json').status(429).json({ error: retryError.message });
             } else {
-              res.status(422).json({ error: 'This page could not be rendered' });
+              res.type('json').status(422).json({ error: 'This page could not be rendered' });
             }
           });
         });

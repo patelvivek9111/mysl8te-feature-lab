@@ -363,6 +363,8 @@ function Review() {
   const [error, setError] = useState('')
   const [media, setMedia] = useState<{ documentId: string; url: string } | null>(null)
   const [openedOriginal, setOpenedOriginal] = useState<string | null>(null)
+  const [mediaFailed, setMediaFailed] = useState<string | null>(null)
+  const [mediaAttempt, setMediaAttempt] = useState(0)
   const [layer, setLayer] = useState<'annotations' | 'similarity'>('annotations')
   const [editedOptions, setEditedOptions] = useState<{ submissionId: string; value: SimilarityOptionsForm } | null>(null)
   const [recalculating, setRecalculating] = useState(false)
@@ -414,7 +416,9 @@ function Review() {
         url = URL.createObjectURL(blob)
         setMedia({ documentId: mediaDocumentId, url })
       }).catch(() => {
-        if (!cancelled && attempt < 3) retry = window.setTimeout(() => load(attempt + 1), 2000)
+        if (cancelled) return
+        if (attempt < 3) retry = window.setTimeout(() => load(attempt + 1), 2000)
+        else setMediaFailed(mediaDocumentId)
       })
     }
     load(1)
@@ -426,7 +430,7 @@ function Review() {
         setMedia((current) => current?.url === url ? null : current)
       }
     }
-  }, [mediaDocumentId])
+  }, [mediaDocumentId, mediaAttempt])
 
   const text = data?.submission.document.textContent ?? ''
   const showSimilarity = layer === 'similarity' && Boolean(data?.submission.similarityReport)
@@ -574,7 +578,14 @@ function Review() {
             onToggle={(event) => { if (event.currentTarget.open) setOpenedOriginal(submission.document.id) }}
           >
             <summary>Original PDF{(submission.document.pageCount ?? 0) > data.markablePages ? ` (pages after ${data.markablePages} are only shown here)` : ''}</summary>
-            {mediaUrl ? <iframe title="PDF preview" className="pdf-frame" src={mediaUrl} /> : <p className="note">Loading the original PDF…</p>}
+            {mediaUrl && <iframe title="PDF preview" className="pdf-frame" src={mediaUrl} />}
+            {!mediaUrl && mediaFailed !== submission.document.id && <p className="note">Loading the original PDF…</p>}
+            {!mediaUrl && mediaFailed === submission.document.id && (
+              <p className="error" role="status">
+                The original PDF could not be loaded.{' '}
+                <button type="button" className="link-button" onClick={() => { setMediaFailed(null); setMediaAttempt((current) => current + 1) }}>Try again</button>
+              </p>
+            )}
           </details>
         )}
         {!pageMarkup && mediaUrl && submission.document.metadata?.previewKind === 'pdf' && <iframe title="PDF preview" className="pdf-frame" src={mediaUrl} />}
