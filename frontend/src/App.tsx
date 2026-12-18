@@ -425,6 +425,7 @@ function Review() {
     return () => {
       cancelled = true
       window.clearTimeout(retry)
+      setMediaFailed((current) => current === mediaDocumentId ? null : current)
       if (url) {
         URL.revokeObjectURL(url)
         setMedia((current) => current?.url === url ? null : current)

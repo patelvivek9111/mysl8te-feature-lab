@@ -813,6 +813,7 @@ export function createApp(hooks: AppHooks = {}) {
       const send = (file: { filePath: string; contentType: string }, retried: boolean) => {
         res.type(file.contentType).sendFile(file.filePath, (error?: NodeJS.ErrnoException) => {
           if (!error || res.headersSent || error.code === 'ECONNABORTED' || error.code === 'ECONNRESET') return;
+          for (const header of ['ETag', 'Last-Modified', 'Accept-Ranges']) res.removeHeader(header);
           if (error.code !== 'ENOENT') {
             next(error);
             return;
@@ -1093,6 +1094,11 @@ export function createApp(hooks: AppHooks = {}) {
   });
 
   app.use((error: Error & { type?: string; code?: string }, _req: Request, res: Response, _next: NextFunction) => {
+    if (!res.headersSent) {
+      // A failed sendFile may already have set the file's type and caching headers.
+      for (const header of ['ETag', 'Last-Modified', 'Accept-Ranges']) res.removeHeader(header);
+      res.type('json');
+    }
     if (error.type === 'entity.parse.failed') {
       res.status(400).json({ error: 'Malformed JSON body' });
       return;

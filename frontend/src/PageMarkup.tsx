@@ -80,15 +80,15 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
   const svgRef = useRef<SVGSVGElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
-    if (!selected) return
-    stageRef.current?.querySelector(`[data-mark-id="${CSS.escape(selected)}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [selected, zoom])
-
   const pageKey = `${documentId}:${page}`
   const image = loaded?.key === pageKey ? loaded.url : null
   const loadError = loaded?.key === pageKey ? loaded.error : ''
   const canRetry = loaded?.key === pageKey && loaded.canRetry
+
+  useEffect(() => {
+    if (!selected) return
+    stageRef.current?.querySelector(`[data-mark-id="${CSS.escape(selected)}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [selected, zoom, image])
 
   useEffect(() => {
     const key = `${documentId}:${page}`
@@ -188,6 +188,10 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
   const boxReady = Boolean(box && box.width >= 0.5 && box.height >= 0.5)
   const text = comment.trim()
   const pending = tool === 'FREE_DRAW' ? strokes.length > 0 : boxReady
+  const limits = (['width', 'height'] as const).filter((field) => {
+    const typed = Number(drafts[field])
+    return Boolean(box) && drafts[field] !== undefined && drafts[field] !== '' && Number.isFinite(typed) && Math.min(typed, 100) > round(box![field]) + 0.05
+  })
   const savable = pending && (tool !== 'FREE_TEXT' || Boolean(text))
 
   // Typed values stay as drafts, so a field can be cleared and retyped, and a width cut short by a large Left
@@ -228,7 +232,7 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
     try {
       await onSaved()
     } catch {
-      setError('The markup was saved, but the page could not refresh. Reload to see it.')
+      setError('The markup was saved; it will appear when the page next refreshes.')
     } finally {
       setSaving(false)
     }
@@ -365,14 +369,18 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
                 data-testid={`box-${field}`}
                 value={drafts[field] ?? (box ? round(box[field]) : '')}
                 onChange={(event) => setBoxField(field, event.target.value)}
+                aria-describedby={limits.length && (field === 'width' || field === 'height') ? `box-limits-${documentId}` : undefined}
                 onBlur={() => {
-                  if (drafts[field] !== undefined && (drafts[field] === '' || !Number.isFinite(Number(drafts[field])))) {
-                    setDrafts((current) => ({ ...current, [field]: box ? String(round(box[field])) : undefined }))
+                  if (box && drafts[field] !== undefined && Number(drafts[field]) !== round(box[field])) {
+                    setDrafts((current) => ({ ...current, [field]: String(round(box[field])) }))
                   }
                 }}
               />
             </label>
           ))}
+          <p className="note" id={`box-limits-${documentId}`} aria-live="polite">
+            {box && limits.map((field) => `${field === 'width' ? 'Width' : 'Height'} limited to ${round(box[field])}% by ${field === 'width' ? 'Left' : 'Top'}.`).join(' ')}
+          </p>
         </fieldset>
       )}
       {teacher && (
@@ -398,7 +406,7 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
               {onPage.map((annotation) => (
                 <li key={annotation.id} data-testid="page-mark">
                   <span>{describe(annotation)}</span>{' '}
-                  <button type="button" className="link-button" aria-pressed={selected === annotation.id} onClick={() => setSelected((current) => current === annotation.id ? null : annotation.id)}>
+                  <button type="button" className="link-button" disabled={!image} aria-pressed={selected === annotation.id} onClick={() => setSelected((current) => current === annotation.id ? null : annotation.id)}>
                     Show on page
                   </button>
                 </li>

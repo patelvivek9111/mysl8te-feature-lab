@@ -241,8 +241,10 @@ test('teacher places a text box by keyboard, zooms, finds it in the page list, a
     await page.keyboard.press('ControlOrMeta+A');
     await page.keyboard.press('Backspace');
     await page.keyboard.type(value);
+    if (value === '95') await expect(page.getByTestId('box-fields')).toContainText('Width limited to 5% by Left.');
   }
   await expect(page.getByTestId('box-width')).toHaveValue('40');
+  await expect(page.getByTestId('box-fields')).not.toContainText('limited');
   for (let i = 0; i < 4; i += 1) await page.keyboard.press('Tab');
   await expect(page.getByTestId('save-markup')).toBeFocused();
   await expect(page.getByTestId('save-markup')).toHaveText('Save text box');
