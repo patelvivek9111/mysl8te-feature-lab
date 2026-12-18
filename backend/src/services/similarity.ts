@@ -1,6 +1,14 @@
 import type { Prisma } from '@prisma/client';
 import prisma from '../db/prisma';
-import { analyzeSimilarity, findExcludedRegions, type CorpusDocument, type ExcludedRegion, type SimilarityResult } from '../similarity';
+import {
+  analyzeSimilarity,
+  findExcludedRegions,
+  type CorpusDocument,
+  type ExcludedRegion,
+  type SimilarityOptions as EngineOptions,
+  type SimilarityResult,
+} from '../similarity';
+import { PEER_PREFIX, withAssignmentIndex } from './similarityCache';
 
 export interface SimilarityOptions {
   excludeQuotes: boolean;
@@ -16,9 +24,6 @@ const DEFAULTS: SimilarityOptions = {
   smallMatchThreshold: 8,
 };
 
-const CORPUS_PREFIX = 'corpus:';
-const PEER_PREFIX = 'submission:';
-
 export function resolveOptions(options?: Partial<SimilarityOptions>): SimilarityOptions {
   const threshold = Number(options?.smallMatchThreshold ?? DEFAULTS.smallMatchThreshold);
   return {
@@ -29,35 +34,24 @@ export function resolveOptions(options?: Partial<SimilarityOptions>): Similarity
   };
 }
 
-export async function loadCorpusFor(submissionId: string, assignmentId: string): Promise<{ corpus: CorpusDocument[]; names: Map<string, string> }> {
-  const references = await prisma.corpusDocument.findMany();
-  const peers = await prisma.submission.findMany({
-    where: { assignmentId, id: { not: submissionId }, document: { textContent: { not: null } } },
-    include: { document: true, student: true },
-  });
-  const corpus: CorpusDocument[] = [];
-  const names = new Map<string, string>();
-  for (const source of references) {
-    const id = `${CORPUS_PREFIX}${source.id}`;
-    const title = `${source.title} — ${source.author}`;
-    corpus.push({ id, title, type: 'REFERENCE', text: source.text, ...(source.sourceUrl ? { url: source.sourceUrl } : {}) });
-    names.set(id, title);
-  }
-  for (const peer of peers) {
-    if (!peer.document.textContent) continue;
-    const id = `${PEER_PREFIX}${peer.id}`;
-    const title = `Another submission by ${peer.student.name}`;
-    corpus.push({ id, title, type: 'STUDENT_PAPER', text: peer.document.textContent });
-    names.set(id, title);
-  }
-  return { corpus, names };
-}
-
-export function runSimilarity(text: string, corpus: CorpusDocument[], options: SimilarityOptions): SimilarityResult {
-  return analyzeSimilarity(text, corpus, {
+export function engineOptions(options: SimilarityOptions): EngineOptions {
+  return {
     excludeQuotes: options.excludeQuotes,
     excludeBibliography: options.excludeBibliography,
     minMatchWords: options.excludeSmallMatches ? options.smallMatchThreshold : 1,
+  };
+}
+
+export function runSimilarity(text: string, corpus: CorpusDocument[], options: SimilarityOptions): SimilarityResult {
+  return analyzeSimilarity(text, corpus, engineOptions(options));
+}
+
+async function analyzeSubmission(submissionId: string, assignmentId: string, text: string, options: SimilarityOptions) {
+  if (!text) return { result: runSimilarity(text, [], options), sourceTexts: new Map<string, string>() };
+  return withAssignmentIndex(assignmentId, (index) => {
+    const result = index.analyze(text, { ...engineOptions(options), excludedSourceIds: [`${PEER_PREFIX}${submissionId}`] });
+    const sourceTexts = new Map(result.sources.map((source) => [source.sourceId, index.get(source.sourceId)?.text ?? '']));
+    return { result, sourceTexts };
   });
 }
 
@@ -116,9 +110,7 @@ export async function buildSimilarityReport(submissionId: string, options?: Part
   if (!submission) return null;
   const resolved = resolveOptions(options);
   const text = submission.document.textContent ?? '';
-  const { corpus } = text ? await loadCorpusFor(submissionId, submission.assignmentId) : { corpus: [] };
-  const result = runSimilarity(text, corpus, resolved);
-  const sourceTexts = new Map(corpus.map((doc) => [doc.id, doc.text]));
+  const { result, sourceTexts } = await analyzeSubmission(submissionId, submission.assignmentId, text, resolved);
 
   await prisma.$transaction(async (tx) => {
     await lockReport(tx, submissionId);

@@ -123,6 +123,11 @@ export class SimilarityIndex {
     return this.idToNum.has(id);
   }
 
+  get(id: string): CorpusDocument | undefined {
+    const num = this.idToNum.get(id);
+    return num === undefined ? undefined : this.docs[num].doc;
+  }
+
   /** Adds a document; a document with an existing id replaces the earlier one. */
   add(doc: CorpusDocument): void {
     if (this.idToNum.has(doc.id)) this.remove(doc.id);

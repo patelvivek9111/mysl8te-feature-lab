@@ -742,8 +742,54 @@ const EXCLUSION_LABELS: Record<string, string> = {
   MANUAL: 'Excluded by the teacher',
 }
 
+class MinHeap<T> {
+  private items: T[] = []
+  private readonly less: (a: T, b: T) => number
+
+  constructor(less: (a: T, b: T) => number) {
+    this.less = less
+  }
+
+  peek(): T | undefined {
+    return this.items[0]
+  }
+
+  push(item: T) {
+    const items = this.items
+    items.push(item)
+    let i = items.length - 1
+    while (i > 0) {
+      const parent = (i - 1) >> 1
+      if (this.less(items[i], items[parent]) >= 0) break
+      ;[items[i], items[parent]] = [items[parent], items[i]]
+      i = parent
+    }
+  }
+
+  pop(): T | undefined {
+    const items = this.items
+    const top = items[0]
+    const tail = items.pop()
+    if (items.length > 0 && tail !== undefined) {
+      items[0] = tail
+      let i = 0
+      for (;;) {
+        const left = 2 * i + 1
+        const right = left + 1
+        let smallest = i
+        if (left < items.length && this.less(items[left], items[smallest]) < 0) smallest = left
+        if (right < items.length && this.less(items[right], items[smallest]) < 0) smallest = right
+        if (smallest === i) break
+        ;[items[i], items[smallest]] = [items[smallest], items[i]]
+        i = smallest
+      }
+    }
+    return top
+  }
+}
+
 // Exclusions win over matches; where matches from different sources overlap, the earlier-listed
-// (higher-percentage) source wins. Swept over interval boundaries so cost scales with spans, not text length.
+// (higher-percentage) source wins. Swept over interval boundaries with a rank heap: O(spans log spans).
 function renderSimilarityPieces(text: string, report: SimilarityReportView | null): Piece[] {
   if (!text) return []
   const spans: Array<{ start: number; end: number; mark: string; comment: string; rank: number }> = []
@@ -760,15 +806,17 @@ function renderSimilarityPieces(text: string, report: SimilarityReportView | nul
     spans.push({ start: clamp(region.startPosition), end: clamp(region.endPosition), mark: 'excluded', comment: EXCLUSION_LABELS[region.reason] ?? 'Excluded from matching', rank: order++ })
   }
   const boundaries = [...new Set([0, text.length, ...spans.flatMap((span) => [span.start, span.end])])].sort((a, b) => a - b)
+  const byStart = spans.filter((span) => span.end > span.start).sort((a, b) => a.start - b.start)
+  const active = new MinHeap<(typeof spans)[number]>((a, b) => a.rank - b.rank)
+  let next = 0
   const pieces: Piece[] = []
   for (let i = 0; i < boundaries.length - 1; i += 1) {
     const from = boundaries[i]
     const to = boundaries[i + 1]
-    if (to <= from) continue
-    let best: (typeof spans)[number] | null = null
-    for (const span of spans) {
-      if (span.start <= from && span.end >= to && (!best || span.rank < best.rank)) best = span
-    }
+    while (next < byStart.length && byStart[next].start <= from) active.push(byStart[next++])
+    while (active.peek() && active.peek()!.end <= from) active.pop()
+    // Every span end is a boundary, so a span still open at `from` covers all of [from, to).
+    const best = active.peek() ?? null
     const last = pieces[pieces.length - 1]
     if (last && last.mark === (best?.mark ?? null) && last.comment === (best?.comment ?? null)) last.text += text.slice(from, to)
     else pieces.push({ text: text.slice(from, to), mark: best?.mark ?? null, comment: best?.comment ?? null })
