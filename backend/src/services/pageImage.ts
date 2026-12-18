@@ -88,6 +88,7 @@ async function longestSidePoints(filePath: string, page: number): Promise<number
 const inflight = new Map<string, Promise<string>>();
 
 const pageCacheDir = () => path.join(uploadDir(), 'pages');
+const LAST_USE_RESOLUTION_MS = 10 * 60_000;
 
 /**
  * Returns a cached PNG (or the original image) for one page; rendering runs once per page.
@@ -101,9 +102,13 @@ export async function pageImage(document: PageDocument, page: number, userId: st
   const cacheDir = pageCacheDir();
   const target = path.join(cacheDir, `${document.id}-${page}.png`);
   try {
-    const now = new Date();
-    // The modification time doubles as last use, so the cache sweep evicts the least recently viewed pages first.
-    await fs.utimes(target, now, now);
+    const { mtimeMs } = await fs.stat(target);
+    // The modification time doubles as last use for the cache sweep. Touching it rarely keeps the ETag stable,
+    // so browsers still get 304s, while the hourly sweep sees a recent enough time to keep viewed pages.
+    if (Date.now() - mtimeMs > LAST_USE_RESOLUTION_MS) {
+      const now = new Date();
+      await fs.utimes(target, now, now);
+    }
     return { filePath: target, contentType: 'image/png' };
   } catch {
     // not rendered yet

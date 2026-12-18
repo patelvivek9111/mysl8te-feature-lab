@@ -17,6 +17,7 @@ import { REVIEW_DECISIONS, refreshAfterSimilarity } from './services/aiAssessmen
 import { ExportBusyError, getFeedbackPdf } from './services/exportRenderer';
 import { COMMENT_MAX_LENGTH, THREAD_MAX_COMMENTS, commentContent, parseStrokeData, strokeBounds, threadDescendants, threadOrder } from './services/annotationInput';
 import { markablePages, pageImage, PageRenderBusyError } from './services/pageImage';
+import { isLockConflict, isTransactionTimeout } from './services/dbErrors';
 import { AnnotationType, Prisma } from '@prisma/client';
 
 export interface AuthedRequest extends Request {
@@ -95,13 +96,6 @@ async function lockAnnotation(tx: Prisma.TransactionClient, id: string): Promise
   return rows[0] ? { isDraft: rows[0].is_draft } : null;
 }
 
-/** PostgreSQL lock_timeout (55P03), a deadlock (40P01), or a Prisma transaction that timed out or never got a connection (P2028). */
-export function isLockConflict(error: unknown): boolean {
-  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
-  if (error.code === 'P2028') return true;
-  const meta = error.meta as { code?: unknown } | undefined;
-  return error.code === 'P2010' && (meta?.code === '55P03' || meta?.code === '40P01');
-}
 
 async function audit(userId: string | undefined, action: string, entity: string, entityId: string, changes?: unknown): Promise<void> {
   await prisma.auditLog.create({ data: { userId, action, entity, entityId, changes: changes ?? undefined } });
@@ -809,7 +803,12 @@ export function createApp() {
         res.status(404).json({ error: 'Page not found' });
         return;
       }
-      res.type(image.contentType).sendFile(image.filePath);
+      res.type(image.contentType).sendFile(image.filePath, (error?: NodeJS.ErrnoException) => {
+        if (!error || res.headersSent) return;
+        // The cache sweep can remove a page between the lookup and the read; the next request renders it again.
+        if (error.code === 'ENOENT') res.status(404).json({ error: 'Page not found' });
+        else next(error);
+      });
     } catch (error) {
       next(error);
     }
@@ -1082,6 +1081,12 @@ export function createApp() {
     if (isLockConflict(error)) {
       res.setHeader('Retry-After', '2');
       res.status(409).json({ error: 'Someone else is changing this feedback right now; try again in a moment' });
+      return;
+    }
+    if (isTransactionTimeout(error)) {
+      console.error(JSON.stringify({ level: 'error', message: error.message }));
+      res.setHeader('Retry-After', '5');
+      res.status(503).json({ error: 'The server is busy; try again in a few seconds' });
       return;
     }
     console.error(JSON.stringify({ level: 'error', message: error.message }));
