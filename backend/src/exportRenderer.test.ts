@@ -10,7 +10,7 @@ import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { createApp } from './app';
 import { seedDemo, DEMO_ACCOUNTS } from './seed';
 import { uploadDir } from './services/extract';
-import { clearExportCache, closeExportRenderer, configureExportRenderer, exportRendererStats } from './services/exportRenderer';
+import { clearExportCache, closeExportRenderer, configureExportRenderer, exportRendererConfig, exportRendererStats } from './services/exportRenderer';
 import prisma from './db/prisma';
 import type { Server } from 'http';
 import type { AddressInfo } from 'net';
@@ -84,6 +84,10 @@ test.before(async () => {
 });
 
 test.after(async () => {
+  const annotationIds = (await prisma.annotation.findMany({ where: { submissionId }, select: { id: true } })).map((row) => row.id);
+  await prisma.auditLog.deleteMany({ where: { entityId: { in: [...annotationIds, submissionId] } } });
+  await prisma.notification.deleteMany({ where: { relatedEntityId: { in: [...annotationIds, submissionId] } } });
+  await prisma.grade.deleteMany({ where: { submissionId } });
   await prisma.annotation.deleteMany({ where: { submissionId } });
   await prisma.submission.deleteMany({ where: { assignmentId } });
   await prisma.document.deleteMany({ where: { id: documentId } });
@@ -149,31 +153,62 @@ test('concurrent identical exports share one render', async () => {
   assert.equal(change.hits + change.shared, 2);
 });
 
+test('draft grades stay out of the student export, and grade changes produce a new export', async () => {
+  const teacher = await login(DEMO_ACCOUNTS.teacher.email, DEMO_ACCOUNTS.teacher.password);
+  const grace = await login(DEMO_ACCOUNTS.grace.email, DEMO_ACCOUNTS.grace.password);
+  const response = await fetch(`${base}/api/submissions/${submissionId}/grade`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${teacher}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ score: 7, feedback: 'Private draft feedback on the map essay' }),
+  });
+  assert.equal(response.status, 200);
+  assert.match(await pdfText((await exportPdf(teacher)).bytes), /Private draft feedback on the map essay/);
+  const hidden = await pdfText((await exportPdf(grace)).bytes);
+  assert.doesNotMatch(hidden, /Private draft feedback/);
+  assert.match(hidden, /No grade has been released/);
+
+  await prisma.grade.update({ where: { submissionId }, data: { isDraft: false, publishedAt: new Date() } });
+  assert.match(await pdfText((await exportPdf(grace)).bytes), /7 \/ 10/);
+  await prisma.grade.update({ where: { submissionId }, data: { score: 9 } });
+  const before = exportRendererStats();
+  assert.match(await pdfText((await exportPdf(grace)).bytes), /9 \/ 10/);
+  assert.equal(delta(before).renders, 1);
+  await prisma.grade.delete({ where: { submissionId } });
+});
+
 test('a full render queue answers 503 with Retry-After, and a stuck render is stopped and recovered from', async () => {
   const teacher = await login(DEMO_ACCOUNTS.teacher.email, DEMO_ACCOUNTS.teacher.password);
+  const grace = await login(DEMO_ACCOUNTS.grace.email, DEMO_ACCOUNTS.grace.password);
+  const previous = exportRendererConfig();
+  const draft = await annotate(teacher, { type: 'POINT', content: 'Draft that makes the two views differ', anchor: { kind: 'text', start: 0, end: 3 } });
   clearExportCache();
-  await configureExportRenderer({ queueLimit: 0 });
+  await configureExportRenderer({ threads: 1, queueLimit: 0 });
   try {
-    const busy = await exportPdf(teacher);
-    assert.equal(busy.status, 503);
-    assert.equal(busy.retryAfter, '5');
+    const results = await Promise.all([exportPdf(teacher), exportPdf(grace)]);
+    assert.deepEqual(results.map((result) => result.status).sort(), [200, 503], 'one render runs and the other is turned away');
+    assert.equal(results.find((result) => result.status === 503)!.retryAfter, '5');
+    assert.equal(exportRendererStats().admitted, 0);
   } finally {
-    await configureExportRenderer({ queueLimit: 16 });
+    await configureExportRenderer({ threads: previous.threads, queueLimit: previous.queueLimit });
+    await prisma.annotation.delete({ where: { id: draft } });
   }
 
+  clearExportCache();
   await configureExportRenderer({ timeoutMs: 1 });
   try {
     assert.equal((await exportPdf(teacher)).status, 500);
   } finally {
-    await configureExportRenderer({ timeoutMs: 60_000 });
+    await configureExportRenderer({ timeoutMs: previous.timeoutMs });
   }
   const recovered = await exportPdf(teacher);
   assert.equal(recovered.status, 200);
   assert.equal(recovered.bytes.subarray(0, 5).toString(), '%PDF-');
+  assert.equal(exportRendererStats().admitted, 0);
 });
 
 test('inline rendering (EXPORT_RENDER_THREADS=0) produces the same document', async () => {
   const teacher = await login(DEMO_ACCOUNTS.teacher.email, DEMO_ACCOUNTS.teacher.password);
+  const previous = exportRendererConfig();
   clearExportCache();
   const onWorker = await pdfText((await exportPdf(teacher)).bytes);
   await configureExportRenderer({ threads: 0 });
@@ -186,6 +221,6 @@ test('inline rendering (EXPORT_RENDER_THREADS=0) produces the same document', as
     assert.equal(delta(before).renders, 1);
     assert.equal(await pdfText(inline.bytes), onWorker);
   } finally {
-    await configureExportRenderer({ threads: 2 });
+    await configureExportRenderer({ threads: previous.threads });
   }
 });

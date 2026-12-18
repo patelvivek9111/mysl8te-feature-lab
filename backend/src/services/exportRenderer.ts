@@ -35,8 +35,8 @@ const envNumber = (name: string, fallback: number) => {
 
 const config: Config = {
   threads: Math.floor(envNumber('EXPORT_RENDER_THREADS', 2)),
-  queueLimit: Math.floor(envNumber('EXPORT_RENDER_QUEUE', 16)),
-  timeoutMs: envNumber('EXPORT_RENDER_TIMEOUT_MS', 60_000),
+  queueLimit: Math.floor(envNumber('EXPORT_RENDER_QUEUE', 8)),
+  timeoutMs: envNumber('EXPORT_RENDER_TIMEOUT_MS', 30_000),
   workerHeapMb: envNumber('EXPORT_RENDER_HEAP_MB', 512),
   cacheBytes: envNumber('EXPORT_CACHE_MB', 64) * 1024 * 1024,
 };
@@ -45,6 +45,8 @@ interface Job {
   input: ExportInput;
   resolve: (pdf: Uint8Array) => void;
   reject: (error: Error) => void;
+  /** Rejects the job if it is still waiting for a worker when it fires. */
+  queueTimer: NodeJS.Timeout;
 }
 
 interface Slot {
@@ -57,6 +59,9 @@ const WORKER_FILE = path.join(__dirname, `pdfExportWorker${path.extname(__filena
 const slots = new Set<Slot>();
 const queue: Job[] = [];
 let nextJobId = 1;
+let closing = false;
+/** Renders admitted and not yet finished, counted from before the original file is read. */
+let admitted = 0;
 
 const cache = new Map<string, Buffer>();
 let cachedBytes = 0;
@@ -94,19 +99,25 @@ function spawn(): Slot {
   return slot;
 }
 
+/** Retires a worker: no new job can reach it, and its exit settles whatever it was running. */
+function retire(slot: Slot, failure: Error) {
+  slots.delete(slot);
+  slot.failure = failure;
+  void slot.worker.terminate();
+}
+
 function pump() {
-  while (queue.length) {
+  while (queue.length && !closing) {
     let slot = [...slots].find((candidate) => !candidate.job);
     if (!slot && slots.size < config.threads) slot = spawn();
     if (!slot) return;
     const job = queue.shift()!;
+    clearTimeout(job.queueTimer);
     const id = nextJobId++;
     const target = slot;
-    const timer = setTimeout(() => {
-      target.failure = new Error('The feedback export took too long to render');
-      void target.worker.terminate();
-    }, config.timeoutMs);
+    const timer = setTimeout(() => retire(target, new Error('The feedback export took too long to render')), config.timeoutMs);
     target.job = { ...job, id, timer };
+    target.failure = null;
     target.worker.ref();
     const original = job.input.originalPdf;
     // Only hand over buffers this module owns outright; small Node Buffers can share a pooled ArrayBuffer.
@@ -117,14 +128,33 @@ function pump() {
 
 function renderOnWorker(input: ExportInput): Promise<Uint8Array> {
   if (config.threads === 0) return renderFeedbackPdf(input);
-  if (queue.length >= config.queueLimit) {
-    stats.rejectedBusy += 1;
-    return Promise.reject(new ExportBusyError());
-  }
   return new Promise((resolve, reject) => {
-    queue.push({ input, resolve, reject });
+    const job: Job = {
+      input,
+      resolve,
+      reject,
+      queueTimer: setTimeout(() => {
+        const index = queue.indexOf(job);
+        if (index < 0) return;
+        queue.splice(index, 1);
+        stats.rejectedBusy += 1;
+        reject(new ExportBusyError());
+      }, config.timeoutMs),
+    };
+    queue.push(job);
     pump();
   });
+}
+
+/** Claims a render slot (running or queued) before any file is read, so rejected requests cost no memory. */
+function admit(): boolean {
+  if (config.threads === 0) return true;
+  if (admitted >= config.threads + config.queueLimit) {
+    stats.rejectedBusy += 1;
+    return false;
+  }
+  admitted += 1;
+  return true;
 }
 
 function remember(key: string, pdf: Buffer) {
@@ -156,14 +186,20 @@ export async function getFeedbackPdf(input: ExportRenderInput, originalPdfPath: 
     stats.shared += 1;
     return pending;
   }
+  if (!admit()) throw new ExportBusyError();
+  const counted = config.threads !== 0;
   stats.misses += 1;
   const render = (async () => {
-    const originalPdf = file && originalPdfPath ? await fs.readFile(originalPdfPath).catch(() => null) : null;
-    const pdf = await renderOnWorker({ ...input, originalPdf });
-    stats.renders += 1;
-    const buffer = Buffer.from(pdf.buffer, pdf.byteOffset, pdf.byteLength);
-    remember(key, buffer);
-    return buffer;
+    try {
+      const originalPdf = file && originalPdfPath ? await fs.readFile(originalPdfPath).catch(() => null) : null;
+      const pdf = await renderOnWorker({ ...input, originalPdf });
+      stats.renders += 1;
+      const buffer = Buffer.from(pdf.buffer, pdf.byteOffset, pdf.byteLength);
+      if (!file || originalPdf) remember(key, buffer);
+      return buffer;
+    } finally {
+      if (counted) admitted -= 1;
+    }
   })();
   inflight.set(key, render);
   try {
@@ -174,7 +210,11 @@ export async function getFeedbackPdf(input: ExportRenderInput, originalPdfPath: 
 }
 
 export function exportRendererStats() {
-  return { ...stats, cachedEntries: cache.size, cachedBytes, workers: slots.size, queued: queue.length, threads: config.threads };
+  return { ...stats, cachedEntries: cache.size, cachedBytes, workers: slots.size, queued: queue.length, admitted };
+}
+
+export function exportRendererConfig(): Config {
+  return { ...config };
 }
 
 export function clearExportCache(): void {
@@ -185,10 +225,20 @@ export function clearExportCache(): void {
 /** Test and benchmark hook. Changing the thread count or heap limit restarts the workers. */
 export async function configureExportRenderer(changes: Partial<Config>): Promise<void> {
   const restart = (changes.threads !== undefined && changes.threads !== config.threads) || (changes.workerHeapMb !== undefined && changes.workerHeapMb !== config.workerHeapMb);
-  Object.assign(config, changes);
   if (restart) await closeExportRenderer();
+  Object.assign(config, changes);
 }
 
+/** Stops every worker and fails queued jobs; later exports start new workers. */
 export async function closeExportRenderer(): Promise<void> {
-  await Promise.all([...slots].map((slot) => slot.worker.terminate()));
+  closing = true;
+  try {
+    for (const job of queue.splice(0)) {
+      clearTimeout(job.queueTimer);
+      job.reject(new Error('The export renderer was shut down'));
+    }
+    await Promise.all([...slots].map((slot) => slot.worker.terminate()));
+  } finally {
+    closing = false;
+  }
 }
