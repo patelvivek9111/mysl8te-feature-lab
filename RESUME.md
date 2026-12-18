@@ -28,8 +28,8 @@ Fresh VM without install having run: `sudo apt-get install -y postgresql poppler
 ## Verify (must stay green)
 
 ```bash
-cd backend && npm run typecheck && npm test     # 87 vitest unit + 44 node:test integration (PostgreSQL; needs poppler-utils)
-cd ../frontend && npm run lint && npm run build && npx playwright test   # lint fails on warnings; 12 E2E with video, starts both servers
+cd backend && npm run typecheck && npm test     # 88 vitest unit + 46 node:test integration (PostgreSQL; needs poppler-utils)
+cd ../frontend && npm run lint && npm run build && npx playwright test   # lint fails on warnings; 13 E2E with video, starts both servers
 ```
 
 CI (`.github/workflows/ci.yml`) runs the same steps on every PR and push to `main` against a fresh PostgreSQL 16 database. Check it with `gh run list --branch cursor/academic-review-lab-ba77`; a red run blocks the task it belongs to. Playwright videos are in the `playwright-results` artifact.
@@ -50,7 +50,7 @@ Schema changes: edit `backend/prisma/schema.prisma`, then `npx prisma migrate de
 
 - `backend/src/app.ts` routes (comment threads lock the annotation row via `lockAnnotation`; grade publish locks all of the submission's annotation rows first; `services/dbErrors.ts` maps lock conflicts to 409); `services/` (similarityCache per-assignment index, auth sessions + password policy, rateLimit, access, extract, similarity service with excluded-offset backfill, AI assessment service with row-locked rebuilds, pdfExport + exportRenderer (worker-thread pool, per-view cache) + pdfExportWorker, pageImage page renders, annotationInput validation); `worker.ts` background jobs; `seed.ts`; `index.ts` boot tasks (stale-model refresh, offset backfill).
 - `backend/src/similarity/` k-gram engine (pure TS). `backend/src/ai-writing/` experimental signal module, evaluation harness, release gates (pure TS).
-- `backend/prisma/` schema and migrations. `frontend/src/App.tsx`, `AiReviewCard.tsx`, `CommentThreads.tsx`, `PageMarkup.tsx`; `frontend/tests/` Playwright.
+- `backend/prisma/` schema and migrations. `frontend/src/App.tsx`, `AiReviewCard.tsx`, `CommentThreads.tsx`, `PageMarkup.tsx` (page area/text/freehand tools, keyboard box fields, marks list, zoom, render retries), `api.ts` (`ApiError` with status and Retry-After); `frontend/tests/` Playwright.
 
 ## Non-negotiables
 
