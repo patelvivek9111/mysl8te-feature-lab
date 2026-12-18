@@ -25,6 +25,7 @@ describe('database error classification', () => {
 
   it('recognizes transaction timeouts separately', () => {
     expect(isTransactionTimeout(known('P2028'))).toBe(true);
+    expect(isTransactionTimeout(known('P2024'))).toBe(true);
     expect(isTransactionTimeout(known('P2034'))).toBe(false);
     expect(isTransactionTimeout(new Error('P2028'))).toBe(false);
   });

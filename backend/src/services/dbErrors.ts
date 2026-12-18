@@ -13,5 +13,5 @@ export function isLockConflict(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientUnknownRequestError && /\b(55P03|40P01)\b|lock timeout|deadlock detected/.test(error.message);
 }
 
-/** A transaction that ran past Prisma's timeout or never got a pooled connection. */
-export const isTransactionTimeout = (error: unknown) => error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028';
+/** A transaction that ran past Prisma's timeout (P2028), or a query that never got a pooled connection (P2024). */
+export const isTransactionTimeout = (error: unknown) => error instanceof Prisma.PrismaClientKnownRequestError && (error.code === 'P2028' || error.code === 'P2024');

@@ -804,7 +804,7 @@ export function createApp() {
         return;
       }
       res.type(image.contentType).sendFile(image.filePath, (error?: NodeJS.ErrnoException) => {
-        if (!error || res.headersSent) return;
+        if (!error || res.headersSent || error.code === 'ECONNABORTED' || error.code === 'ECONNRESET') return;
         // The cache sweep can remove a page between the lookup and the read; the next request renders it again.
         if (error.code === 'ENOENT') res.status(404).json({ error: 'Page not found' });
         else next(error);
@@ -1080,7 +1080,7 @@ export function createApp() {
     }
     if (isLockConflict(error)) {
       res.setHeader('Retry-After', '2');
-      res.status(409).json({ error: 'Someone else is changing this feedback right now; try again in a moment' });
+      res.status(409).json({ error: 'The request conflicted with another change; try again in a moment' });
       return;
     }
     if (isTransactionTimeout(error)) {
