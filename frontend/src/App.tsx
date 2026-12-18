@@ -362,6 +362,7 @@ function Review() {
   const [comment, setComment] = useState('Look at how certain the families sound.')
   const [error, setError] = useState('')
   const [media, setMedia] = useState<{ documentId: string; url: string } | null>(null)
+  const [openedOriginal, setOpenedOriginal] = useState<string | null>(null)
   const [layer, setLayer] = useState<'annotations' | 'similarity'>('annotations')
   const [editedOptions, setEditedOptions] = useState<{ submissionId: string; value: SimilarityOptionsForm } | null>(null)
   const [recalculating, setRecalculating] = useState(false)
@@ -395,7 +396,9 @@ function Review() {
 
   const previewKind = data?.submission.document.metadata?.previewKind
   const pageDrawable = (data?.markablePages ?? 0) > 0 && data?.submission.document.processingStatus === 'COMPLETED'
-  const mediaDocumentId = data && (previewKind === 'pdf' || (!pageDrawable && (previewKind === 'image' || previewKind === 'audio' || previewKind === 'video')))
+  // With page markup on, the original PDF is only a fallback, so it is downloaded when its panel is first opened.
+  const originalWanted = previewKind === 'pdf' && (!pageDrawable || openedOriginal === data?.submission.document.id)
+  const mediaDocumentId = data && (originalWanted || (!pageDrawable && (previewKind === 'image' || previewKind === 'audio' || previewKind === 'video')))
     ? data.submission.document.id
     : null
   const mediaUrl = media?.documentId === mediaDocumentId ? media.url : null
@@ -564,10 +567,14 @@ function Review() {
             onSaved={reload}
           />
         )}
-        {pageMarkup && mediaUrl && submission.document.metadata?.previewKind === 'pdf' && (
-          <details className="original-pdf" data-testid="original-pdf">
+        {pageMarkup && submission.document.metadata?.previewKind === 'pdf' && (
+          <details
+            className="original-pdf"
+            data-testid="original-pdf"
+            onToggle={(event) => { if (event.currentTarget.open) setOpenedOriginal(submission.document.id) }}
+          >
             <summary>Original PDF{(submission.document.pageCount ?? 0) > data.markablePages ? ` (pages after ${data.markablePages} are only shown here)` : ''}</summary>
-            <iframe title="PDF preview" className="pdf-frame" src={mediaUrl} />
+            {mediaUrl ? <iframe title="PDF preview" className="pdf-frame" src={mediaUrl} /> : <p className="note">Loading the original PDF…</p>}
           </details>
         )}
         {!pageMarkup && mediaUrl && submission.document.metadata?.previewKind === 'pdf' && <iframe title="PDF preview" className="pdf-frame" src={mediaUrl} />}

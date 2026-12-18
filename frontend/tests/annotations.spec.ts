@@ -20,6 +20,33 @@ async function signIn(page: Page, email: string, password: string) {
   await expect(page.getByRole('heading', { name: /workspace/ })).toBeVisible();
 }
 
+/** Draws the pointer and special keys into the recorded video; plain typing is not labelled. */
+async function showInputs(page: Page) {
+  await page.addInitScript(() => {
+    const special = new Set(['Enter', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'Backspace']);
+    window.addEventListener('DOMContentLoaded', () => {
+      const cursor = document.createElement('div');
+      cursor.style.cssText = 'position:fixed;z-index:99999;width:14px;height:14px;margin:-7px 0 0 -7px;border-radius:50%;background:rgba(220,40,40,.7);border:2px solid white;pointer-events:none;left:-20px;top:-20px';
+      document.body.appendChild(cursor);
+      window.addEventListener('mousemove', (event) => { cursor.style.left = `${event.clientX}px`; cursor.style.top = `${event.clientY}px`; }, true);
+      const label = document.createElement('div');
+      label.style.cssText = 'position:fixed;z-index:99999;right:16px;bottom:16px;padding:6px 12px;border-radius:8px;background:rgba(20,20,20,.85);color:white;font:600 16px system-ui;pointer-events:none;display:none';
+      document.body.appendChild(label);
+      let timer = 0;
+      window.addEventListener('keydown', (event) => {
+        const target = event.target as HTMLInputElement | null;
+        const modified = event.ctrlKey || event.metaKey || event.altKey;
+        if (target?.type === 'password' || (!special.has(event.key) && !modified)) return;
+        const name = ({ ' ': 'Space', ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', Enter: '↵ Enter', Escape: 'Esc' } as Record<string, string>)[event.key] ?? event.key;
+        label.textContent = `${event.ctrlKey ? 'Ctrl ' : ''}${event.metaKey ? '⌘ ' : ''}${event.altKey ? 'Alt ' : ''}${name}`;
+        label.style.display = 'block';
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => { label.style.display = 'none'; }, 1000);
+      }, true);
+    });
+  });
+}
+
 async function signOut(page: Page) {
   await page.getByRole('button', { name: 'Sign out' }).click();
   await expect(page.getByTestId('login-submit')).toBeVisible();
@@ -163,4 +190,93 @@ test('teacher draws an area box and a freehand mark on a PDF page', async ({ pag
   await expect(page.getByTestId('thread').filter({ hasText: 'Circle the claim.' })).toContainText('Drawing on page 1');
   await page.getByTestId('original-pdf').locator('summary').click();
   await expect(page.getByTitle('PDF preview')).toBeVisible();
+});
+
+test('teacher places a text box by keyboard, zooms, finds it in the page list, and sees retry messages', async ({ page }) => {
+  await showInputs(page);
+  await signIn(page, 'alan@demo.lab', 'DemoStudent!2026');
+  await page.getByTestId('course-HIST210').click();
+  const card = page.getByTestId('assignment-Optional source notes');
+  await card.locator('input[type="file"]').setInputFiles({ name: 'archive.pdf', mimeType: 'application/pdf', buffer: Buffer.from(ONE_PAGE_PDF) });
+  await card.getByRole('button', { name: 'Upload' }).click();
+  await expect(page.getByTestId('processing-status')).toContainText('COMPLETED', { timeout: 15000 });
+  const submissionUrl = page.url();
+  await signOut(page);
+
+  await signIn(page, 'ada@demo.lab', 'DemoTeacher!2026');
+  let busy = true;
+  let refusedRenders = 0;
+  await page.route('**/api/documents/*/pages/1', async (route) => {
+    if (!busy) return route.continue();
+    refusedRenders += 1;
+    return route.fulfill({
+      status: 429,
+      headers: { 'Retry-After': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ error: 'Too many pages are rendering for you right now; try again in a few seconds' }),
+    });
+  });
+  const originalDownloads: string[] = [];
+  page.on('request', (request) => {
+    if (/\/api\/documents\/[^/]+\/file$/.test(new URL(request.url()).pathname)) originalDownloads.push(request.url());
+  });
+  await page.goto(submissionUrl);
+  await expect(page.getByTestId('page-load-error')).toContainText('Too many pages are rendering for you right now; try again in a few seconds. Retrying in 1 s');
+  busy = false;
+  await expect(page.getByRole('img', { name: 'Page 1 of the submission' })).toBeVisible();
+  await expect(page.getByTestId('page-load-error')).toHaveCount(0);
+  expect(refusedRenders).toBeGreaterThan(0);
+
+  await page.getByTestId('annotation-comment').fill('Cite the archive here.');
+  await page.getByTestId('tool-area').focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByTestId('tool-text')).toBeChecked();
+  await page.getByTestId('box-x').focus();
+  for (const value of ['50', '60', '40', '12']) {
+    await page.keyboard.press('ControlOrMeta+A');
+    await page.keyboard.type(value);
+    await page.keyboard.press('Tab');
+  }
+  await expect(page.getByTestId('save-markup')).toBeFocused();
+  await expect(page.getByTestId('save-markup')).toHaveText('Save text box');
+
+  let refused = false;
+  await page.route('**/api/submissions/*/annotations', async (route) => {
+    if (route.request().method() !== 'POST' || refused) return route.continue();
+    refused = true;
+    return route.fulfill({
+      status: 409,
+      headers: { 'Retry-After': '2', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ error: 'The request conflicted with another change; try again in a moment' }),
+    });
+  });
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('alert')).toContainText('try again in a moment. Your markup is still here, so you can save it again.');
+  await page.getByTestId('save-markup').focus();
+  await page.keyboard.press('Enter');
+  const textBox = page.getByTestId('saved-text');
+  await expect(textBox).toHaveText('Cite the archive here.');
+  const mark = page.getByTestId('page-mark').filter({ hasText: 'Cite the archive here.' });
+  await expect(mark).toContainText('Text box at 50% from left, 60% from top, 40 by 12%');
+  await expect(page.getByTestId('thread').filter({ hasText: 'Cite the archive here.' })).toContainText('Text box on page 1');
+
+  await mark.getByRole('button', { name: 'Show on page' }).click();
+  await expect(textBox).toHaveClass(/selected/);
+  await expect(mark.getByRole('button', { name: 'Unmark' })).toHaveAttribute('aria-pressed', 'true');
+
+  const stage = page.getByTestId('page-stage');
+  const before = (await stage.boundingBox())!.width;
+  await page.getByTestId('markup-zoom').selectOption('200');
+  await expect.poll(async () => (await stage.boundingBox())!.width / before).toBeGreaterThan(1.9);
+  const zoomedStage = (await stage.boundingBox())!;
+  const zoomedText = (await textBox.boundingBox())!;
+  expect(zoomedText.width / zoomedStage.width).toBeCloseTo(0.4, 1);
+  await page.getByTestId('markup-zoom').selectOption('100');
+
+  expect(originalDownloads).toHaveLength(0);
+  await page.getByTestId('original-pdf').locator('summary').click();
+  await expect(page.getByTitle('PDF preview')).toBeVisible();
+  expect(originalDownloads).toHaveLength(1);
+
+  await page.reload();
+  await expect(page.getByTestId('saved-text')).toHaveText('Cite the archive here.');
 });

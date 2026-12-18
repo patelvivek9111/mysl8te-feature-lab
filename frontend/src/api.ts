@@ -35,6 +35,25 @@ export async function signOut(everywhere = false): Promise<void> {
   sessionStorage.removeItem('lab_user');
 }
 
+export class ApiError extends Error {
+  status: number;
+  /** Seconds from the Retry-After header, when the server says the request can be repeated. */
+  retryAfter: number | null;
+
+  constructor(message: string, status: number, retryAfter: number | null) {
+    super(message);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
+async function failure(response: Response, fallback: string): Promise<ApiError> {
+  const payload = await response.json().catch(() => ({ error: '' })) as { error?: string };
+  const seconds = Number(response.headers.get('Retry-After'));
+  const retryAfter = Number.isFinite(seconds) && seconds > 0 && seconds <= 60 ? seconds : null;
+  return new ApiError(payload.error || fallback, response.status, retryAfter);
+}
+
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
   const token = getToken();
@@ -44,10 +63,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   }
   const response = await fetch(path, { ...options, headers });
   if (response.status === 401 && token) expireSession();
-  if (!response.ok) {
-    const payload = await response.json().catch(() => ({ error: response.statusText }));
-    throw new Error(payload.error || 'Request failed');
-  }
+  if (!response.ok) throw await failure(response, response.statusText || 'Request failed');
   if (response.headers.get('content-type')?.includes('application/json')) {
     return response.json() as Promise<T>;
   }
@@ -60,6 +76,6 @@ export async function apiBlob(path: string): Promise<Blob> {
   if (token) headers.set('Authorization', `Bearer ${token}`);
   const response = await fetch(path, { headers });
   if (response.status === 401 && token) expireSession();
-  if (!response.ok) throw new Error('Download failed');
+  if (!response.ok) throw await failure(response, 'Download failed');
   return response.blob();
 }

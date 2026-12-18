@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react'
-import { api, apiBlob } from './api'
+import { api, apiBlob, ApiError } from './api'
 
 export interface PageAnnotation {
   id: string
@@ -16,9 +16,14 @@ export interface PageAnnotation {
 }
 
 type Point = { x: number; y: number }
-type Tool = 'AREA' | 'FREE_DRAW'
+type Box = { x: number; y: number; width: number; height: number }
+type Tool = 'AREA' | 'FREE_TEXT' | 'FREE_DRAW'
 
 const MAX_POINTS = 5000
+const AUTO_RETRIES = 3
+const ZOOMS = [100, 125, 150, 200]
+const BOX_FIELDS: Array<[keyof Box, string]> = [['x', 'Left'], ['y', 'Top'], ['width', 'Width'], ['height', 'Height']]
+const TOOL_LABELS: Record<string, string> = { AREA: 'Area box', FREE_TEXT: 'Text box', FREE_DRAW: 'Drawing' }
 
 function parseStrokes(strokeData: string | null): Point[][] {
   try {
@@ -33,8 +38,18 @@ const countPoints = (strokes: Point[][]) => strokes.reduce((sum, stroke) => sum 
 
 const polyline = (points: Point[]) => points.map((point) => `${point.x},${point.y}`).join(' ')
 
+const round = (value: number) => Math.round(value * 10) / 10
+
+const sentence = (message: string) => /[.!?…]$/.test(message) ? message : `${message}.`
+
 function isPageAnnotation(annotation: { type: string; anchor: { kind: string } | null; width: number | null }): boolean {
-  return annotation.type === 'FREE_DRAW' || (annotation.anchor?.kind !== 'text' && annotation.type === 'AREA' && annotation.width !== null)
+  if (annotation.type === 'FREE_DRAW') return true
+  return annotation.anchor?.kind !== 'text' && (annotation.type === 'AREA' || annotation.type === 'FREE_TEXT') && annotation.width !== null
+}
+
+function describe(annotation: PageAnnotation): string {
+  const where = `${round(annotation.x)}% from left, ${round(annotation.y)}% from top, ${round(annotation.width ?? 0)} by ${round(annotation.height ?? 0)}%`
+  return `${TOOL_LABELS[annotation.type] ?? annotation.type} at ${where}${annotation.content ? `: ${annotation.content}` : ''}`
 }
 
 interface Props {
@@ -49,32 +64,58 @@ interface Props {
 
 export function PageMarkup({ submissionId, documentId, pages, annotations, teacher, comment, onSaved }: Props) {
   const [page, setPage] = useState(1)
-  const [loaded, setLoaded] = useState<{ key: string; url: string | null; error: string } | null>(null)
+  const [loaded, setLoaded] = useState<{ key: string; url: string | null; error: string; canRetry: boolean } | null>(null)
+  const [attempt, setAttempt] = useState(0)
   const [tool, setTool] = useState<Tool>('AREA')
   const [area, setArea] = useState<{ from: Point; to: Point } | null>(null)
   const [strokes, setStrokes] = useState<Point[][]>([])
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
+  const [zoom, setZoom] = useState(100)
+  const [naturalWidth, setNaturalWidth] = useState(0)
+  const [selected, setSelected] = useState<string | null>(null)
   const drawing = useRef(false)
+  const autoRetries = useRef(0)
   const svgRef = useRef<SVGSVGElement>(null)
 
   const pageKey = `${documentId}:${page}`
   const image = loaded?.key === pageKey ? loaded.url : null
   const loadError = loaded?.key === pageKey ? loaded.error : ''
+  const canRetry = loaded?.key === pageKey && loaded.canRetry
 
   useEffect(() => {
+    const key = `${documentId}:${page}`
     let url = ''
     let cancelled = false
+    let timer = 0
     apiBlob(`/api/documents/${documentId}/pages/${page}`).then((blob) => {
       if (cancelled) return
       url = URL.createObjectURL(blob)
-      setLoaded({ key: `${documentId}:${page}`, url, error: '' })
-    }).catch(() => { if (!cancelled) setLoaded({ key: `${documentId}:${page}`, url: null, error: 'This page could not be shown.' }) })
+      autoRetries.current = 0
+      setLoaded({ key, url, error: '', canRetry: false })
+    }).catch((err: unknown) => {
+      if (cancelled) return
+      const busy = err instanceof ApiError && (err.status === 429 || err.status === 503)
+      if (busy && autoRetries.current < AUTO_RETRIES) {
+        autoRetries.current += 1
+        const wait = err.retryAfter ?? 3
+        setLoaded({ key, url: null, error: `${sentence(err.message)} Retrying in ${wait} s…`, canRetry: false })
+        timer = window.setTimeout(() => setAttempt((current) => current + 1), wait * 1000)
+        return
+      }
+      setLoaded({ key, url: null, error: err instanceof ApiError ? err.message : 'This page could not be shown.', canRetry: true })
+    })
     return () => {
       cancelled = true
+      window.clearTimeout(timer)
       if (url) URL.revokeObjectURL(url)
     }
-  }, [documentId, page])
+  }, [documentId, page, attempt])
+
+  function retryNow() {
+    autoRetries.current = 0
+    setAttempt((current) => current + 1)
+  }
 
   function discard() {
     setArea(null)
@@ -95,6 +136,7 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
   }
 
   const pointCount = countPoints(strokes)
+  const boxTool = tool === 'AREA' || tool === 'FREE_TEXT'
 
   function down(event: PointerEvent<SVGSVGElement>) {
     if (!teacher || !event.isPrimary || event.button !== 0) return
@@ -102,14 +144,14 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
     svgRef.current?.setPointerCapture?.(event.pointerId)
     drawing.current = true
     const point = toPoint(event)
-    if (tool === 'AREA') setArea({ from: point, to: point })
+    if (boxTool) setArea({ from: point, to: point })
     else setStrokes((current) => current.length < 50 && countPoints(current) < MAX_POINTS ? [...current, [point]] : current)
   }
 
   function move(event: PointerEvent<SVGSVGElement>) {
     if (!drawing.current || !event.isPrimary) return
     const point = toPoint(event)
-    if (tool === 'AREA') {
+    if (boxTool) {
       setArea((current) => current && { ...current, to: point })
       return
     }
@@ -126,95 +168,213 @@ export function PageMarkup({ submissionId, documentId, pages, annotations, teach
     drawing.current = false
   }
 
-  const box = area && {
+  const box: Box | null = area && {
     x: Math.min(area.from.x, area.to.x),
     y: Math.min(area.from.y, area.to.y),
     width: Math.abs(area.to.x - area.from.x),
     height: Math.abs(area.to.y - area.from.y),
   }
-  const pending = tool === 'AREA' ? Boolean(box && box.width >= 0.5 && box.height >= 0.5) : strokes.length > 0
+  const boxReady = Boolean(box && box.width >= 0.5 && box.height >= 0.5)
+  const text = comment.trim()
+  const pending = tool === 'FREE_DRAW' ? strokes.length > 0 : boxReady
+  const savable = pending && (tool !== 'FREE_TEXT' || Boolean(text))
+
+  function setBoxField(field: keyof Box, raw: string) {
+    const value = Number(raw)
+    if (raw === '' || !Number.isFinite(value)) return
+    const next = { ...(box ?? { x: 10, y: 10, width: 30, height: 10 }), [field]: Math.max(0, Math.min(100, value)) }
+    next.width = Math.min(next.width, 100 - next.x)
+    next.height = Math.min(next.height, 100 - next.y)
+    setArea({ from: { x: next.x, y: next.y }, to: { x: next.x + next.width, y: next.y + next.height } })
+  }
 
   async function save() {
     setError('')
     setSaving(true)
     try {
-      const content = comment.trim() || undefined
-      const body = tool === 'AREA'
-        ? { type: 'AREA', page, ...box, content, color: '#c0392b' }
-        : { type: 'FREE_DRAW', page, strokeData: JSON.stringify(strokes), content, color: '#c0392b' }
+      const content = text || undefined
+      const body = tool === 'FREE_DRAW'
+        ? { type: 'FREE_DRAW', page, strokeData: JSON.stringify(strokes), content, color: '#c0392b' }
+        : { type: tool, page, ...box, content, color: tool === 'FREE_TEXT' ? '#2c5f8a' : '#c0392b' }
       await api(`/api/submissions/${submissionId}/annotations`, { method: 'POST', body: JSON.stringify(body) })
       discard()
       await onSaved()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save the markup')
+      const message = err instanceof Error ? err.message : 'Could not save the markup'
+      const retryable = err instanceof ApiError && [409, 429, 503].includes(err.status)
+      setError(retryable ? `${sentence(message)} Your markup is still here, so you can save it again.` : message)
     } finally {
       setSaving(false)
     }
   }
 
+  function changePage(next: number) {
+    if (!confirmDiscard()) return
+    autoRetries.current = 0
+    setSelected(null)
+    setPage(next)
+  }
+
+  function changeTool(next: Tool) {
+    if (next === tool) return
+    if (next !== 'FREE_DRAW' && boxTool) {
+      setTool(next)
+      return
+    }
+    if (!confirmDiscard()) return
+    setTool(next)
+  }
+
   const onPage = annotations.filter((annotation) => annotation.page === page && isPageAnnotation(annotation))
+  const textBoxes = onPage.filter((annotation) => annotation.type === 'FREE_TEXT')
+  const zoomed = zoom !== 100 && naturalWidth > 0
+  const stageStyle = zoomed ? { width: `calc(min(${naturalWidth}px, 100%) * ${zoom / 100})` } : undefined
+  const markClass = (id: string) => selected === id ? 'selected' : undefined
 
   return (
     <div className="page-markup" data-testid="page-markup">
       <div className="page-toolbar">
         {pages > 1 && (
           <label>Page
-            <select data-testid="markup-page" value={page} onChange={(event) => { if (confirmDiscard()) setPage(Number(event.target.value)) }}>
+            <select data-testid="markup-page" value={page} onChange={(event) => changePage(Number(event.target.value))}>
               {Array.from({ length: pages }, (_, index) => <option key={index + 1} value={index + 1}>{index + 1} of {pages}</option>)}
             </select>
           </label>
         )}
+        <label>Zoom
+          <select data-testid="markup-zoom" value={zoom} onChange={(event) => setZoom(Number(event.target.value))}>
+            {ZOOMS.map((level) => <option key={level} value={level}>{level}%</option>)}
+          </select>
+        </label>
         {teacher && (
           <fieldset className="layer-toggle">
             <legend>Draw on the page</legend>
-            <label><input type="radio" name="markup-tool" data-testid="tool-area" checked={tool === 'AREA'} onChange={() => { if (confirmDiscard()) setTool('AREA') }} /> Area box</label>
-            <label><input type="radio" name="markup-tool" data-testid="tool-freehand" checked={tool === 'FREE_DRAW'} onChange={() => { if (confirmDiscard()) setTool('FREE_DRAW') }} /> Freehand</label>
+            <label><input type="radio" name="markup-tool" data-testid="tool-area" checked={tool === 'AREA'} onChange={() => changeTool('AREA')} /> Area box</label>
+            <label><input type="radio" name="markup-tool" data-testid="tool-text" checked={tool === 'FREE_TEXT'} onChange={() => changeTool('FREE_TEXT')} /> Text box</label>
+            <label><input type="radio" name="markup-tool" data-testid="tool-freehand" checked={tool === 'FREE_DRAW'} onChange={() => changeTool('FREE_DRAW')} /> Freehand</label>
           </fieldset>
         )}
       </div>
-      <div className="page-stage">
-        {image && <img src={image} alt={`Page ${page} of the submission`} className="page-image" draggable={false} />}
-        {!image && !loadError && <p className="note">Rendering page…</p>}
-        {loadError && <p className="error">{loadError}</p>}
-        {image && (
-          <svg
-            ref={svgRef}
-            className={teacher ? 'page-overlay drawable' : 'page-overlay'}
-            data-testid="page-overlay"
-            viewBox="0 0 100 100"
-            preserveAspectRatio="none"
-            onPointerDown={down}
-            onPointerMove={move}
-            onPointerUp={up}
-            onPointerCancel={up}
-            role="img"
-            aria-label={`${onPage.length} markup${onPage.length === 1 ? '' : 's'} on page ${page}`}
-          >
-            {onPage.map((annotation) => annotation.type === 'FREE_DRAW'
-              ? (
-                <g key={annotation.id} data-testid="saved-drawing" stroke={annotation.color ?? '#c0392b'}>
-                  <title>{annotation.content || 'Drawing'}</title>
-                  {parseStrokes(annotation.strokeData).map((stroke, index) => <polyline key={index} points={polyline(stroke)} fill="none" strokeWidth={2} vectorEffect="non-scaling-stroke" />)}
-                </g>
-              )
-              : (
-                <rect key={annotation.id} data-testid="saved-area" x={annotation.x} y={annotation.y} width={annotation.width ?? 0} height={annotation.height ?? 0} fill="none" stroke={annotation.color ?? '#c0392b'} strokeWidth={2} vectorEffect="non-scaling-stroke">
-                  <title>{annotation.content || 'Area'}</title>
-                </rect>
+      <div className="page-scroll" data-testid="page-scroll">
+        <div className={zoomed ? 'page-stage zoomed' : 'page-stage'} style={stageStyle} data-testid="page-stage">
+          {image && (
+            <img
+              src={image}
+              alt={`Page ${page} of the submission`}
+              className="page-image"
+              draggable={false}
+              onLoad={(event) => setNaturalWidth(event.currentTarget.naturalWidth)}
+            />
+          )}
+          {!image && !loadError && <p className="note">Rendering page…</p>}
+          {loadError && (
+            <p className="error" role="status" data-testid="page-load-error">
+              {loadError} {canRetry && <button type="button" className="link-button" data-testid="page-retry" onClick={retryNow}>Try again</button>}
+            </p>
+          )}
+          {image && (
+            <div className="page-text-layer" aria-hidden="true">
+              {textBoxes.map((annotation) => (
+                <div
+                  key={annotation.id}
+                  data-testid="saved-text"
+                  className={selected === annotation.id ? 'page-text-box selected' : 'page-text-box'}
+                  style={{ left: `${annotation.x}%`, top: `${annotation.y}%`, width: `${annotation.width}%`, height: `${annotation.height}%`, borderColor: annotation.color ?? '#2c5f8a' }}
+                >
+                  {annotation.content}
+                </div>
               ))}
-            {box && tool === 'AREA' && <rect className="pending" {...box} fill="rgba(192,57,43,0.12)" stroke="#c0392b" strokeDasharray="4 3" strokeWidth={2} vectorEffect="non-scaling-stroke" />}
-            {tool === 'FREE_DRAW' && strokes.map((stroke, index) => <polyline key={index} className="pending" points={polyline(stroke)} fill="none" stroke="#c0392b" strokeWidth={2} vectorEffect="non-scaling-stroke" />)}
-          </svg>
-        )}
+              {tool === 'FREE_TEXT' && box && (
+                <div className="page-text-box pending" style={{ left: `${box.x}%`, top: `${box.y}%`, width: `${box.width}%`, height: `${box.height}%` }}>{text}</div>
+              )}
+            </div>
+          )}
+          {image && (
+            <svg
+              ref={svgRef}
+              className={teacher ? 'page-overlay drawable' : 'page-overlay'}
+              data-testid="page-overlay"
+              viewBox="0 0 100 100"
+              preserveAspectRatio="none"
+              onPointerDown={down}
+              onPointerMove={move}
+              onPointerUp={up}
+              onPointerCancel={up}
+              role="img"
+              aria-label={`${onPage.length} markup${onPage.length === 1 ? '' : 's'} on page ${page}; listed below the page`}
+            >
+              {onPage.map((annotation) => {
+                if (annotation.type === 'FREE_DRAW') {
+                  return (
+                    <g key={annotation.id} data-testid="saved-drawing" className={markClass(annotation.id)} stroke={annotation.color ?? '#c0392b'}>
+                      <title>{annotation.content || 'Drawing'}</title>
+                      {parseStrokes(annotation.strokeData).map((stroke, index) => <polyline key={index} points={polyline(stroke)} fill="none" strokeWidth={2} vectorEffect="non-scaling-stroke" />)}
+                    </g>
+                  )
+                }
+                if (annotation.type === 'FREE_TEXT') return null
+                return (
+                  <rect key={annotation.id} data-testid="saved-area" className={markClass(annotation.id)} x={annotation.x} y={annotation.y} width={annotation.width ?? 0} height={annotation.height ?? 0} fill="none" stroke={annotation.color ?? '#c0392b'} strokeWidth={2} vectorEffect="non-scaling-stroke">
+                    <title>{annotation.content || 'Area'}</title>
+                  </rect>
+                )
+              })}
+              {box && tool === 'AREA' && <rect className="pending" {...box} fill="rgba(192,57,43,0.12)" stroke="#c0392b" strokeDasharray="4 3" strokeWidth={2} vectorEffect="non-scaling-stroke" />}
+              {tool === 'FREE_DRAW' && strokes.map((stroke, index) => <polyline key={index} className="pending" points={polyline(stroke)} fill="none" stroke="#c0392b" strokeWidth={2} vectorEffect="non-scaling-stroke" />)}
+            </svg>
+          )}
+        </div>
       </div>
+      {teacher && boxTool && (
+        <fieldset className="box-fields" data-testid="box-fields">
+          <legend>Box position in percent of the page (or drag on the page)</legend>
+          {BOX_FIELDS.map(([field, label]) => (
+            <label key={field}>{label}
+              <input
+                type="number"
+                min={0}
+                max={100}
+                step={0.5}
+                data-testid={`box-${field}`}
+                value={box ? round(box[field]) : ''}
+                onChange={(event) => setBoxField(field, event.target.value)}
+              />
+            </label>
+          ))}
+        </fieldset>
+      )}
       {teacher && (
         <div className="button-row">
-          <button type="button" data-testid="save-markup" disabled={!pending || saving} onClick={save}>{saving ? 'Saving…' : tool === 'AREA' ? 'Save area comment' : 'Save drawing'}</button>
+          <button type="button" data-testid="save-markup" disabled={!savable || saving} onClick={save}>
+            {saving ? 'Saving…' : tool === 'AREA' ? 'Save area comment' : tool === 'FREE_TEXT' ? 'Save text box' : 'Save drawing'}
+          </button>
           <button type="button" className="link-button" disabled={!pending} onClick={discard}>Clear</button>
-          <span className="note">{tool === 'AREA' ? 'Drag to draw a box.' : `Draw one or more strokes, then save. ${pointCount} of ${MAX_POINTS} points.`} Uses the annotation comment above.</span>
+          <span className="note">
+            {tool === 'AREA' && 'Drag to draw a box, or enter its position. Uses the annotation comment above.'}
+            {tool === 'FREE_TEXT' && 'Drag or enter a box; its text is the annotation comment above.'}
+            {tool === 'FREE_DRAW' && `Draw one or more strokes, then save. ${pointCount} of ${MAX_POINTS} points. Uses the annotation comment above.`}
+          </span>
         </div>
       )}
       {error && <p className="error" role="alert">{error}</p>}
+      {image && (
+        <div className="page-marks-panel">
+          <h3 id={`page-marks-${documentId}`}>Markup on page {page}</h3>
+          {onPage.length === 0 && <p className="note">No markup on this page yet.</p>}
+          {onPage.length > 0 && (
+            <ol className="page-marks" data-testid="page-marks" aria-labelledby={`page-marks-${documentId}`}>
+              {onPage.map((annotation) => (
+                <li key={annotation.id} data-testid="page-mark">
+                  <span>{describe(annotation)}</span>{' '}
+                  <button type="button" className="link-button" aria-pressed={selected === annotation.id} onClick={() => setSelected((current) => current === annotation.id ? null : annotation.id)}>
+                    {selected === annotation.id ? 'Unmark' : 'Show on page'}
+                  </button>
+                </li>
+              ))}
+            </ol>
+          )}
+        </div>
+      )}
     </div>
   )
 }
