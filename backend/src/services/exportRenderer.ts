@@ -109,7 +109,16 @@ function retire(slot: Slot, failure: Error) {
 function pump() {
   while (queue.length && !closing) {
     let slot = [...slots].find((candidate) => !candidate.job);
-    if (!slot && slots.size < config.threads) slot = spawn();
+    if (!slot && slots.size < config.threads) {
+      try {
+        slot = spawn();
+      } catch (error) {
+        const failed = queue.shift()!;
+        clearTimeout(failed.queueTimer);
+        failed.reject(error instanceof Error ? error : new Error(String(error)));
+        continue;
+      }
+    }
     if (!slot) return;
     const job = queue.shift()!;
     clearTimeout(job.queueTimer);
@@ -240,5 +249,6 @@ export async function closeExportRenderer(): Promise<void> {
     await Promise.all([...slots].map((slot) => slot.worker.terminate()));
   } finally {
     closing = false;
+    pump();
   }
 }
