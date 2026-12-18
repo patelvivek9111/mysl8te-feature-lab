@@ -103,6 +103,14 @@ test('cached assignment index matches a fresh index and follows edits, deletions
   assert.deepEqual(afterRemoval, summary(await uncached(a)));
   assert.equal(afterRemoval.sources.some((s) => s.id === `submission:${b}`), false);
 
+  // An empty extraction counts as no text, as it did before caching.
+  const cText = (await prisma.document.findUniqueOrThrow({ where: { id: cDoc.documentId } })).textContent;
+  await prisma.document.update({ where: { id: cDoc.documentId }, data: { textContent: '' } });
+  const afterEmpty = summary(await buildSimilarityReport(a));
+  assert.deepEqual(afterEmpty, summary(await uncached(a)));
+  assert.equal(afterEmpty.sources.some((s) => s.id === `submission:${c}`), false);
+  await prisma.document.update({ where: { id: cDoc.documentId }, data: { textContent: cText } });
+
   // A new peer appears between calls.
   const d = await addSubmission(1, 2, `${words(11, 20)} ${SHARED}`);
   assert.deepEqual(summary(await buildSimilarityReport(a)), summary(await uncached(a)));
