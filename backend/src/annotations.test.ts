@@ -77,13 +77,13 @@ async function upload(token: string, bytes: Buffer, name: string, type: string):
 /** Holds a row lock on an annotation from outside the API, the way a slow concurrent thread write would. */
 type LockHolder = { release: () => Promise<void>; waitForWaiters: (count: number) => Promise<void> };
 
-async function holdAnnotationLock(annotationId: string): Promise<LockHolder> {
+async function holdAnnotationLock(annotationId: string, table: 'annotations' | 'comments' = 'annotations'): Promise<LockHolder> {
   let release!: () => void;
   const released = new Promise<void>((resolve) => { release = resolve; });
   let locked!: (pid: number) => void;
   const ready = new Promise<number>((resolve) => { locked = resolve; });
   const holder = prisma.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM annotations WHERE id = ${annotationId} FOR UPDATE`;
+    await tx.$queryRawUnsafe(`SELECT id FROM ${table} WHERE id = $1 FOR UPDATE`, annotationId);
     const [{ pid }] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
     locked(pid);
     await released;
@@ -230,6 +230,30 @@ test('a thread write that cannot get the row lock in time fails with 409 and lea
     assert.equal(await prisma.comment.count({ where: { annotationId } }), 0);
     assert.equal(await prisma.notification.count({ where: { relatedEntityId: submissionId, type: 'COMMENT_ADDED' } }), notificationsBefore);
     assert.equal((await post(`/api/annotations/${annotationId}/comments`, teacher, { content: 'Works once the lock is gone' })).status, 201);
+  } finally {
+    await json(`/api/annotations/${annotationId}`, teacher, { method: 'DELETE' });
+  }
+});
+
+test('a lock timeout raised by an ORM statement inside the transaction also answers 409 and changes nothing', async () => {
+  const teacher = await login(DEMO_ACCOUNTS.teacher.email, DEMO_ACCOUNTS.teacher.password);
+  const submissionId = await gradedSubmissionId(teacher);
+  const created = await post(`/api/submissions/${submissionId}/annotations`, teacher, { type: 'POINT', content: 'ORM lock', anchor: { kind: 'text', start: 0, end: 5 } });
+  const annotationId = created.body.annotation.id as string;
+  try {
+    const reply = await post(`/api/annotations/${annotationId}/comments`, teacher, { content: 'Row held by another writer' });
+    // The annotation row is free, so the route's raw FOR UPDATE succeeds; its ORM deleteMany then waits on the comment row.
+    const lock = await holdAnnotationLock(reply.body.comment.id, 'comments');
+    let removed: { status: number; body: { error?: string } };
+    try {
+      removed = await json(`/api/comments/${reply.body.comment.id}`, teacher, { method: 'DELETE' });
+    } finally {
+      await lock.release();
+    }
+    assert.equal(removed.status, 409);
+    assert.match(removed.body.error ?? '', /try again/);
+    assert.equal(await prisma.comment.count({ where: { id: reply.body.comment.id } }), 1);
+    assert.equal(await prisma.auditLog.count({ where: { action: 'delete_comment', entityId: reply.body.comment.id } }), 0);
   } finally {
     await json(`/api/annotations/${annotationId}`, teacher, { method: 'DELETE' });
   }
@@ -439,11 +463,19 @@ test('PDF and image pages render for drawing, with access checks and stroke vali
   assert.deepEqual([drawing.body.annotation.x, drawing.body.annotation.y, drawing.body.annotation.width, drawing.body.annotation.height], [10, 20, 50, 55]);
   const area = await post(route, teacher, { type: 'AREA', page: 1, x: 5, y: 5, width: 30, height: 20, content: 'This heading' });
   assert.equal(area.status, 201);
+  const textBox = await post(route, teacher, { type: 'FREE_TEXT', page: 1, x: 50, y: 60, width: 40, height: 12, content: 'Cite the source here' });
+  assert.equal(textBox.status, 201);
+  assert.deepEqual([textBox.body.annotation.x, textBox.body.annotation.width, textBox.body.annotation.content], [50, 40, 'Cite the source here']);
   for (const invalid of [
     { type: 'FREE_DRAW', page: 1, strokeData: '[]' },
     { type: 'FREE_DRAW', page: 1, strokeData: [[{ x: 10, y: 120 }]] },
     { type: 'FREE_DRAW', page: 2, strokeData: [[{ x: 10, y: 10 }]] },
     { type: 'AREA', page: 2, x: 5, y: 5, width: 10, height: 10 },
+    { type: 'FREE_TEXT', page: 1, x: 5, y: 5, width: 10, height: 10 },
+    { type: 'FREE_TEXT', page: 1, x: 5, y: 5, width: 10, height: 10, content: '   ' },
+    { type: 'FREE_TEXT', page: 1, x: 95, y: 5, width: 10, height: 10, content: 'Off the page' },
+    { type: 'FREE_TEXT', page: 1, x: 5, y: 5, width: 0, height: 10, content: 'No width' },
+    { type: 'FREE_TEXT', page: 2, x: 5, y: 5, width: 10, height: 10, content: 'No such page' },
   ]) {
     assert.equal((await post(route, teacher, invalid)).status, 400, JSON.stringify(invalid));
   }
@@ -462,4 +494,28 @@ test('PDF and image pages render for drawing, with access checks and stroke vali
   assert.ok(Math.max(width, height) <= 2000 && Math.max(width, height) >= 1900, `rendered ${width}x${height}`);
   const cached = await fs.readdir(path.join(uploadDir(), 'pages'));
   assert.equal(cached.some((name) => name.includes('.tmp-')), false);
+});
+
+test('a cached page removed by the sweep between lookup and send is rendered again instead of 404', async () => {
+  const alan = await login(DEMO_ACCOUNTS.alan.email, DEMO_ACCOUNTS.alan.password);
+  const pdfId = await upload(alan, Buffer.from(ONE_PAGE_PDF), 'swept.pdf', 'application/pdf');
+  const documentId = (await json(`/api/submissions/${pdfId}`, alan)).body.submission.document.id as string;
+  let removals = 0;
+  const sweeping = createApp({
+    beforePageSend: async (filePath) => {
+      if (!filePath.includes(`${path.sep}pages${path.sep}`)) return;
+      removals += 1;
+      await fs.rm(filePath, { force: true });
+    },
+  }).listen(0, '127.0.0.1');
+  await new Promise((resolve) => sweeping.once('listening', resolve));
+  try {
+    const route = `http://127.0.0.1:${(sweeping.address() as AddressInfo).port}/api/documents/${documentId}/pages/1`;
+    const response = await fetch(route, { headers: { Authorization: `Bearer ${alan}` } });
+    assert.equal(response.status, 200);
+    assert.equal(Buffer.from(await response.arrayBuffer()).subarray(1, 4).toString(), 'PNG');
+    assert.equal(removals, 1);
+  } finally {
+    await new Promise((resolve) => sweeping.close(resolve));
+  }
 });

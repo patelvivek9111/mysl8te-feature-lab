@@ -10,7 +10,7 @@ export function isLockConflict(error: unknown): boolean {
     const meta = error.meta as { code?: unknown } | undefined;
     return error.code === 'P2010' && (meta?.code === '55P03' || meta?.code === '40P01');
   }
-  return error instanceof Prisma.PrismaClientUnknownRequestError && /\b(55P03|40P01)\b|lock timeout|deadlock detected/.test(error.message);
+  return error instanceof Prisma.PrismaClientUnknownRequestError && /\bcode: "(55P03|40P01)"/.test(error.message);
 }
 
 /** A transaction that ran past Prisma's timeout (P2028), or a query that never got a pooled connection (P2024). */

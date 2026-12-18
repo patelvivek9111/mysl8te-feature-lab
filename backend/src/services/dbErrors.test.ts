@@ -12,7 +12,13 @@ describe('database error classification', () => {
     expect(isLockConflict(known('P2010', { code: '40P01' }))).toBe(true);
     expect(isLockConflict(known('P2034'))).toBe(true);
     expect(isLockConflict(unknown('Error occurred during query execution: ... code: "55P03", message: "canceling statement due to lock timeout"'))).toBe(true);
-    expect(isLockConflict(unknown('ERROR: deadlock detected'))).toBe(true);
+    expect(isLockConflict(unknown('Error occurred during query execution: ... code: "40P01", message: "deadlock detected"'))).toBe(true);
+  });
+
+  it('matches only the SQLSTATE in ORM error messages, not words that user data could contain', () => {
+    expect(isLockConflict(unknown('ERROR: deadlock detected'))).toBe(false);
+    expect(isLockConflict(unknown('Unique constraint failed on value "lock timeout 55P03"'))).toBe(false);
+    expect(isLockConflict(unknown('... code: "23505", message: "duplicate key 55P03"'))).toBe(false);
   });
 
   it('does not report other failures as lock conflicts', () => {

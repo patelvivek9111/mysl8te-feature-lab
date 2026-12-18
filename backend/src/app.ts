@@ -101,7 +101,10 @@ async function audit(userId: string | undefined, action: string, entity: string,
   await prisma.auditLog.create({ data: { userId, action, entity, entityId, changes: changes ?? undefined } });
 }
 
-export function createApp() {
+/** Test seams for races that cannot be timed from outside the process. */
+export type AppHooks = { beforePageSend?: (filePath: string) => Promise<void> };
+
+export function createApp(hooks: AppHooks = {}) {
   const app = express();
   app.disable('x-powered-by');
   const trustProxy = process.env.TRUST_PROXY;
@@ -588,9 +591,13 @@ export function createApp() {
         res.status(400).json({ error: 'Only drawings carry stroke data' });
         return;
       }
-      if (type === 'AREA' && (req.body.width !== undefined || req.body.height !== undefined)
-        && !(coords.width && coords.height && coords.x + coords.width <= 100 && coords.y + coords.height <= 100)) {
-        res.status(400).json({ error: 'An area needs a positive width and height inside the page' });
+      const pageBox = (type === 'AREA' || type === 'FREE_TEXT') && (req.body.width !== undefined || req.body.height !== undefined);
+      if (pageBox && !(coords.width && coords.height && coords.x + coords.width <= 100 && coords.y + coords.height <= 100)) {
+        res.status(400).json({ error: 'A box needs a positive width and height inside the page' });
+        return;
+      }
+      if (type === 'FREE_TEXT' && pageBox && !content) {
+        res.status(400).json({ error: 'A text box needs text' });
         return;
       }
       if (coords.x + (coords.width ?? 0) > 100 || coords.y + (coords.height ?? 0) > 100) {
@@ -601,7 +608,7 @@ export function createApp() {
         res.status(400).json({ error: 'The annotation anchor is too large' });
         return;
       }
-      if ((type === 'FREE_DRAW' || (type === 'AREA' && req.body.width !== undefined)) && page > markablePages(submission.document)) {
+      if ((type === 'FREE_DRAW' || pageBox) && page > markablePages(submission.document)) {
         res.status(400).json({ error: 'That page cannot be drawn on for this file' });
         return;
       }
@@ -803,12 +810,33 @@ export function createApp() {
         res.status(404).json({ error: 'Page not found' });
         return;
       }
-      res.type(image.contentType).sendFile(image.filePath, (error?: NodeJS.ErrnoException) => {
-        if (!error || res.headersSent || error.code === 'ECONNABORTED' || error.code === 'ECONNRESET') return;
-        // The cache sweep can remove a page between the lookup and the read; the next request renders it again.
-        if (error.code === 'ENOENT') res.status(404).json({ error: 'Page not found' });
-        else next(error);
-      });
+      const send = (file: { filePath: string; contentType: string }, retried: boolean) => {
+        res.type(file.contentType).sendFile(file.filePath, (error?: NodeJS.ErrnoException) => {
+          if (!error || res.headersSent || error.code === 'ECONNABORTED' || error.code === 'ECONNRESET') return;
+          if (error.code !== 'ENOENT') {
+            next(error);
+            return;
+          }
+          // The cache sweep can remove a page between the lookup and the read; render it again once.
+          if (retried) {
+            res.status(404).json({ error: 'Page not found' });
+            return;
+          }
+          pageImage(document, Number(req.params.page), req.user!.id).then((again) => {
+            if (again) send(again, true);
+            else res.status(404).json({ error: 'Page not found' });
+          }).catch((retryError: unknown) => {
+            if (retryError instanceof PageRenderBusyError) {
+              res.setHeader('Retry-After', '3');
+              res.status(429).json({ error: retryError.message });
+            } else {
+              res.status(422).json({ error: 'This page could not be rendered' });
+            }
+          });
+        });
+      };
+      if (hooks.beforePageSend) await hooks.beforePageSend(image.filePath);
+      send(image, false);
     } catch (error) {
       next(error);
     }
