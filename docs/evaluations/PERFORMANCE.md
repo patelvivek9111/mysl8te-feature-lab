@@ -25,10 +25,27 @@ Known costs: each cached assignment holds its own copy of the reference corpus; 
 
 `renderSimilarityPieces` in `frontend/src/App.tsx` sweeps span boundaries with a rank heap: O(s log s) for s passages and exclusions (previously O(s²)). A randomized comparison of 3,000 reports against the previous implementation produced identical output.
 
+## Document scale and feedback export (PERF-2, 2026-12-18)
+
+Command: `cd backend && npm run bench:export -- 500 25`. It builds a 25 MB PDF (300 text pages plus an incompressible 23.6 MB attachment standing in for scanned content) and runs the production extractor on it, then creates a temporary submission (61,253 characters) and drives the real HTTP API: 500 annotations (highlight, underline, strikethrough, point comments, a quarter with comment text), 100 replies, 10 submission loads, and feedback exports. During each cold export it probes `/api/health` every 10 ms and records the event-loop delay histogram. Request logging is silenced. Everything it creates is deleted afterwards. Same environment as above.
+
+| Measurement | Result |
+| --- | --- |
+| 25 MB / 300-page PDF extraction (`pdftotext` + `pdfinfo`, 1.15M characters) | p50 316 ms, max 361 ms (3 runs) |
+| Annotation save, `POST /api/submissions/:id/annotations` (500 sequential) | p50 12.4 ms, p95 18.2 ms, max 23.5 ms |
+| Reply save, `POST /api/annotations/:id/comments` (100) | p50 4.7 ms, p95 7.0 ms |
+| Submission load with 500 annotations and 100 replies (433 KB JSON, 10 runs) | p50 25 ms, p95 35 ms |
+| Feedback export, first after start (spawns the worker) | 492 ms; event-loop delay max 11 ms; health p95 1.0 ms |
+| Feedback export, cold render on a warm worker (125 KB PDF) | 178 ms; event-loop delay max 8.5 ms; health max 2.7 ms |
+| Feedback export, cache hit (dominated by loading the submission) | 23 ms |
+| Feedback export rendered inline (`EXPORT_RENDER_THREADS=0`, the previous behaviour) | 207 ms; event-loop delay max 166 ms; only 3 health probes answered during the render |
+
+How export rendering works now: `backend/src/services/exportRenderer.ts` renders on a pool of worker threads (`EXPORT_RENDER_THREADS`, default 2; `0` renders inline). Each request is authorized and reduced to the viewer's own view (drafts removed for students) before the renderer sees it. Results are cached in memory, keyed by a SHA-256 of that exact view plus the stored original file's path, size, and modification time, so any edit, publish, grade change, or role difference renders again; identical concurrent requests share one render. Limits: at most `threads + EXPORT_RENDER_QUEUE` (default 8) renders admitted at once, counted before the original file is read; more get `503` with `Retry-After: 5`. A render that runs longer than `EXPORT_RENDER_TIMEOUT_MS` (default 30 s) terminates its worker, and a job waiting that long in the queue gets `503`. Worker heap is capped by `EXPORT_RENDER_HEAP_MB` (default 512). The cache holds `EXPORT_CACHE_MB` (default 64), skipping any PDF over a quarter of that. Tests: `backend/src/exportRenderer.test.ts`.
+
+Known limits: the worker heap cap does not cover pdf-lib's ArrayBuffer memory, so a hostile 25 MB PDF is bounded by the upload limit and the timeout rather than the heap cap; there is no per-user share of the render queue; the cache is per process, so several API processes each render once.
+
 ## Open
 
-- 25 MB PDF extraction time.
-- Annotation save latency and a 500-annotation document (load, render, export).
-- Annotated PDF export still renders on the request thread.
-- Concurrent user capacity.
-- Targets for each of the above.
+- Concurrent user capacity (multi-user load test).
+- Targets for each measurement above.
+- Feedback export of a large original PDF (200 embedded pages) on the worker.
